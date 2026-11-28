@@ -60,10 +60,6 @@ chmod +x /etc/rc.local
 systemctl enable rc-local
 systemctl start rc-local.service
 
-# // disable ipv6
-echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6
-sed -i '$ i\echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6' /etc/rc.local
-
 # // update
 apt update -y
 apt upgrade -y
@@ -89,6 +85,9 @@ apt install cron -y
 
 apt install irqbalance -y
 systemctl enable --now irqbalance
+
+# // install megatools
+apt-get install -y megatools
 
 # // set time GMT +8
 ln -fs /usr/share/zoneinfo/Asia/Kuala_Lumpur /etc/localtime
@@ -463,16 +462,11 @@ harden-kernel
 echo "0 1 * * * root delete" >> /etc/crontab
 echo "0 2 * * * root xp-xray" >> /etc/crontab
 echo "0 5 * * * root reboot" >> /etc/crontab
-echo "0 14 * * * root backup" >> /etc/crontab
-echo "0 23 * * * root clear-log" >> /etc/crontab
 echo "0 5 * * * root clear-log" >> /etc/crontab
-echo "0 12 * * * root clear-log" >> /etc/crontab
-echo "0 18 * * * root clear-log" >> /etc/crontab
-echo "0 1 * * * root backup" >> /etc/crontab
 echo "0 3 * * * root /usr/bin/xp-xray" >> /etc/crontab
 echo "0 4 * * * root /usr/bin/delete" >> /etc/crontab
 echo "0 9 * * * root /usr/bin/clear-log" >> /etc/crontab
-#echo "10 23 * * * root /usr/bin/backup" >> /etc/crontab
+
 
 # // remove unnecessary files
 cd
