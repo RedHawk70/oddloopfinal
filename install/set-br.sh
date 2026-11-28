@@ -47,14 +47,22 @@ chmod +x restore
 chmod +x limit-speed
 chmod +x clear-log
 
-# custom rclone
 cat <<EOF > /root/.config/rclone/rclone.conf
 [dr]
 type = drive
 scope = drive
-token = {"access_token":"ya29.a0AeXRPp58FAmmDygCAB20FbnpfpZRiv72T5k8_enesoV0l4rtv0u7Fgcr3nAoSupzGm9hT-lzDzDy3LT1LhHR9Z71IrlqBD38BnryhDMQfVNfi3eYvtzxDoDIvJ_XU9ugOOF_JlkzfhLLFPNQVqQvBTZv3n4uTkThae8i_qBgaCgYKAUoSARASFQHGX2MiB3or38tOJH09P5rlrHqOQQ0175","token_type":"Bearer","refresh_token":"1//0gjYDcteseoaHCgYIARAAGBASNwF-L9Iro5DIXkhT28BQePyJiKkR-qIr4hLFnkCEpEO6pNbUwHgHhnoOK62IYo6oEwxUueQufvI","expiry":"2025-03-16T23:49:24.3586405+08:00"}
-EOF
+token = {"access_token":"ya29.a0AehfTOkNlZIylXXpz5aKg46kHycjSFDiDicMiUlqKvV5m1cK-Ytrjn9tdbf2IN4NKheMJyKPrERH2EErW6z4NV1-M16YSB037SkQw1y5mu8z5JHCcKG3bav9dYDcP-WxGAjw6ZG5U62i8U99k7TZtDauBaznqHAgIBwS28NIzh5mOKUuvhod0Qv68k_me65BY7ke4tq3aCgYKAUYSARUSFQHGX2MiCfYCMYdwf4K02Seg1Hezeg0207","token_type":"Bearer","refresh_token":"1//0gpPaBlDJuGhHCgYIARAAGBASSQF-L9IrYQH9Sra-Dk72BspBADGEWs4xW59KEAPzsvieV9RQaVh3IRkNZyKaOFCqwXTkeLY4o1iMW66AIKlG4yTcFwUFUUd-w7o","expiry":"2026-11-29T02:00:01.341827548+08:00","expires_in":3599}
+client_id = 1027481433067-qslcjtkh61nuetnm4qh3op0d8qiqu2g1.apps.googleusercontent.com
+client_secret = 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
+team_drive = 
 
+[mega]
+type = mega
+user = aznilwan2@gmail.com
+pass = NM-dJHg3Spg-qkiuhbMCOlm7m-4CIfK4Gg
+session_id = 1WdgrAP6ZVDCpr_v6lY-XWJsT241OWxYdVZvXU3TKPHhtjyM-r6_lFIdSA
+master_key = Zc2H7QychzfZg3GhFJe8Yg==
+EOF
 
 # install speedtest ookla latest
 # 1️⃣ Update package list
