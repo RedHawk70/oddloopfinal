@@ -329,6 +329,7 @@ bash "$tmp_dir/xraay-bot/install.sh"
 # // download script
 cd /usr/bin
 wget -O proxy-warp "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/proxy-warp.sh"
+wget -O install-backup-timer "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/install/install-backup-timer.sh"
 wget -O socks-manager "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/socks-manager.sh"
 wget -O change-dropbear "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/change-dropbear.sh"
 wget -O menu-noobzvpn "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/menu-noobzvpn.sh"
@@ -389,7 +390,7 @@ wget -O dns "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/syst
 wget -O netf "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/netf.sh"
 chmod +x add-host
 chmod +x menu
-#chmod +x install
+chmod +x install-backup-timer
 chmod +x add-ssh
 chmod +x trial
 chmod +x del-ssh
@@ -449,14 +450,12 @@ chmod +x menu-noobzvpn
 chmod +x change-dropbear
 chmod +x proxy-warp
 chmod +x cek-xray
-#chmod +x quota-vless
-#sed -i 's/\r$//' /usr/bin/quota-vless
 sed -i 's/\r$//' /usr/bin/proxy-warp
 sed -i 's/\r$//' /usr/bin/menu-noobzvpn
 sed -i 's/\r$//' /usr/bin/change-dropbear
 sed -i 's/\r$//' /usr/bin/install-figlet
 sed -i 's/\r$//' /usr/bin/cek-xray
-#quota-vless
+install-backup-timer
 install-figlet
 harden-kernel
 echo "0 1 * * * root delete" >> /etc/crontab
