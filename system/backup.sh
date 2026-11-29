@@ -13,8 +13,28 @@ purple='\e[0;35m'
 orange='\e[0;33m'
 NC='\e[0m'
 clear
-IP=$(wget -qO- https://icanhazip.com) || exit 1
-[[ "$IP" =~ ^[0-9a-fA-F:.]+$ ]] || { echo "IP VPS tidak sah." >&2; exit 1; }
+echo -e "[ ${green}INFO${NC} ] Menentukan IP VPS . . . "
+
+# Ambil IP awam. Jangan mati senyap jika internet/DNS terganggu:
+# cuba beberapa sumber, kemudian jatuh balik ke IP tempatan.
+IP=""
+if command -v wget >/dev/null 2>&1; then
+    for ip_url in https://icanhazip.com https://api.ipify.org https://ifconfig.me/ip; do
+        IP=$(wget -qO- --timeout=8 --tries=1 "$ip_url" 2>/dev/null | tr -d '[:space:]') || true
+        [[ "$IP" =~ ^[0-9a-fA-F:.]+$ ]] && break
+        IP=""
+    done
+fi
+if [[ -z "$IP" ]] && command -v ip >/dev/null 2>&1; then
+    IP=$(ip -4 route get 1.1.1.1 2>/dev/null \
+        | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+fi
+if [[ -z "$IP" ]]; then
+    echo "RALAT: gagal menentukan IP VPS — tiada sambutan internet/DNS dan tiada laluan IP tempatan." >&2
+    echo "Semak: getent hosts icanhazip.com ; cat /etc/resolv.conf" >&2
+    exit 1
+fi
+[[ "$IP" =~ ^[0-9a-fA-F:.]+$ ]] || { echo "IP VPS tidak sah: $IP" >&2; exit 1; }
 date=$(date +"%Y-%m-%d-%H:%M:%S")
 umask 077
 workdir=$(mktemp -d) || exit 1
@@ -37,6 +57,19 @@ fi
 [[ "$domain" =~ ^[a-zA-Z0-9.:-]+$ ]] || domain="$IP"
 [[ ! -d /home/vps/public_html ]] || cp -r /home/vps/public_html backup/public_html || exit 1
 cp /etc/shadow /etc/gshadow /etc/passwd /etc/group backup/ || exit 1
+
+# Sertakan unit systemd timer dan logrotate supaya VPS baru boleh terus
+# menjadualkan backup selepas restore (dulu unit ini tertinggal).
+mkdir -p backup/systemd backup/logrotate || exit 1
+for unit in vps-backup.service vps-backup.timer; do
+    if [[ -f "/etc/systemd/system/$unit" ]]; then
+        cp -a "/etc/systemd/system/$unit" "backup/systemd/$unit" || exit 1
+    fi
+done
+if [[ -f /etc/logrotate.d/vps-backup ]]; then
+    cp -a /etc/logrotate.d/vps-backup backup/logrotate/vps-backup || exit 1
+fi
+
 archive="$IP-$date-$domain-oddloop.zip"
 zip -qr "$archive" backup || exit 1
 
@@ -117,7 +150,11 @@ remote_label() {
 }
 
 args=()
-[[ "${BACKUP_DRY_RUN:-0}" == "1" ]] && args+=(--dry-run)
+DRY_RUN=0
+if [[ "${BACKUP_DRY_RUN:-0}" == "1" ]]; then
+    args+=(--dry-run)
+    DRY_RUN=1
+fi
 # Folder tujuan pada setiap remote. Tukar jika mahu guna folder lain.
 BACKUP_DIR="${BACKUP_DIR:-backup}"
 # Simpan hanya backup yang lebih muda daripada tempoh ini (contoh: 24h, 48h, 7d).
@@ -138,6 +175,9 @@ if [[ -z "${CLEAN_INCLUDE:-}" ]]; then
 fi
 
 echo -e "[ ${green}INFO${NC} ] Remote dijumpai: ${#REMOTES[@]} (${conf_file})"
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo -e "[ ${orange}INFO${NC} ] Mod DRY-RUN: tiada fail dimuat naik dan pautan tidak dijana."
+fi
 uploaded=()
 failed=()
 
@@ -182,8 +222,21 @@ fi
 # Jana pautan perkongsian ikut jenis backend. Jika backend tidak menyokong
 # pautan awam atau akaun menyekat perkongsian, path rclone tetap dipaparkan.
 make_link() {
-    local remote="$1" type="$2" link
-    link=$(rclone link "$remote:$BACKUP_DIR/$archive" 2>/dev/null || true)
+    local remote="$1" type="$2" link err
+    # Dalam dry-run fail tidak wujud di remote; jangan cuba jana pautan.
+    [[ $DRY_RUN -eq 1 ]] && { printf '%s' ""; return 0; }
+
+    link=""
+    if ! link=$(rclone link "$remote:$BACKUP_DIR/$archive" 2>"$workdir/link.err"); then
+        # Kadangkala permission/link belum propagate sejurus selepas upload.
+        sleep 2
+        if ! link=$(rclone link "$remote:$BACKUP_DIR/$archive" 2>"$workdir/link.err"); then
+            err=$(tail -n 1 "$workdir/link.err" 2>/dev/null)
+            [[ -n "$err" ]] && echo -e "   [ ${orange}AMARAN${NC} ] $err" >&2
+            printf '%s' ""
+            return 0
+        fi
+    fi
     case "$type" in
         drive)
             if [[ "$link" =~ [\?\&]id=([a-zA-Z0-9_-]+) || "$link" =~ drive\.google\.com/file/d/([a-zA-Z0-9_-]+) ]]; then
@@ -230,6 +283,8 @@ for entry in "${uploaded[@]}"; do
     echo "$label:"
     if [[ -n "$link" ]]; then
         echo "$link"
+    elif [[ $DRY_RUN -eq 1 ]]; then
+        echo "Pautan tidak dijana (mod DRY-RUN — fail tidak dimuat naik)."
     else
         echo "Pautan gagal dijana. Gunakan path Rclone."
     fi
