@@ -5,6 +5,11 @@
 # Auther  : NiLphreakz
 # (C) Copyright 2022
 # =========================================
+# Kegunaan: restore [--with-accounts]
+#   --with-accounts  Turut pulihkan /etc/passwd, /etc/shadow, /etc/group,
+#                    /etc/gshadow daripada backup. AMARAN: boleh menukar
+#                    UID/GID dan merosakkan servis. Lalai: TIDAK dipulihkan.
+# =========================================
 # PROVIDED
 creditt=$(cat /root/provided 2>/dev/null || true)
 # BANNER COLOUR
@@ -29,6 +34,34 @@ orange='\e[0;33m'
 NC='\e[0m'
 TERM=${TERM:-xterm}
 export TERM
+
+usage() {
+    cat <<'EOF'
+Kegunaan: restore [--with-accounts]
+
+  --with-accounts   Pulihkan juga /etc/passwd, /etc/shadow, /etc/group dan
+                    /etc/gshadow daripada backup. AMARAN: ini boleh menukar
+                    UID/GID sistem, menghilangkan user servis dan menyebabkan
+                    xray/nginx gagal. Secara lalai fail akaun TIDAK disentuh.
+  -h, --help        Tunjuk bantuan ini.
+
+URL/path remote juga boleh diberi terus sebagai argumen, contoh:
+  restore dr:backup/vps.zip
+  restore --with-accounts https://drive.google.com/...
+EOF
+}
+
+WITH_ACCOUNTS=0
+PRESET_URL=""
+for arg in "$@"; do
+    case "$arg" in
+        --with-accounts) WITH_ACCOUNTS=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) echo "Pilihan tidak dikenali: $arg" >&2; usage >&2; exit 1 ;;
+        *) PRESET_URL="$arg" ;;
+    esac
+done
+
 clear 2>/dev/null || true
 echo ""
 echo -e   "  \e[$line═══════════════════════════════════════════════════════\e[m"
@@ -40,7 +73,12 @@ echo " Please Insert VPS Data Backup Link To Restore The Data"
 echo ""
 #read -rp " Password File: " -e InputPass
 command -v unzip >/dev/null 2>&1 || { echo "unzip tidak dipasang. Pasang dengan: apt install unzip" >&2; exit 1; }
-read -rp "Link Google Drive/OneDrive/Dropbox/MEGA atau path remote (cth. dr:backup/fail.zip): " -e url
+if [[ -n "$PRESET_URL" ]]; then
+    url="$PRESET_URL"
+    printf 'Sumber: %s\n' "$url"
+else
+    read -rp "Link Google Drive/OneDrive/Dropbox/MEGA atau path remote (cth. dr:backup/fail.zip): " -e url
+fi
 url="${url#"${url%%[![:space:]]*}"}"
 url="${url%"${url##*[![:space:]]}"}"
 [[ -n "$url" ]] || { echo "Tiada pautan/path dimasukkan. Restore dibatalkan." >&2; exit 1; }
@@ -166,6 +204,56 @@ unzip -q "$workdir/backup.zip" -d "$workdir" || exit 1
 backup_dir="$workdir/backup"
 xray_dir=/usr/local/etc/xray
 configlist_dir=/etc/xray/configlist
+xray_log_dir=${XRAY_LOG_DIR:-/var/log/xray}
+
+# >>> bantuan pemulihan >>>
+strip_acl() {
+    [[ -e "$1" ]] || return 0
+    command -v setfacl >/dev/null 2>&1 || return 0
+    setfacl -R -b "$1" 2>/dev/null || true
+}
+
+# Betulkan ownership/mode selepas salin. Restore asal guna `umask 077`
+# + `cp -r`, jadi folder jadi 700 dan fail 600; bila servis jalan sebagai
+# `xray` (bukan root), ia dapat "permission denied". ACL lama (cth.
+# user:985) juga boleh menyekat walaupun chmod nampak betul.
+normalize_xray() {
+    [[ -d "$xray_dir" ]] || return 0
+
+    if ! command -v setfacl >/dev/null 2>&1; then
+        echo -e "[ ${orange}AMARAN${NC} ] 'setfacl' tiada; ACL lama tidak dibuang. Pasang: apt install acl"
+    fi
+    strip_acl "$xray_dir"
+
+    local grp
+    if id -u xray >/dev/null 2>&1; then
+        grp=$(id -gn xray 2>/dev/null) || grp=xray
+        chown -R "root:$grp" "$xray_dir" 2>/dev/null || true
+        find "$xray_dir" -type d -exec chmod 750 {} + 2>/dev/null || true
+        find "$xray_dir" -type f -exec chmod 640 {} + 2>/dev/null || true
+        [[ -f "$xray_dir/config.json" ]] && chmod 644 "$xray_dir/config.json"
+    else
+        # Tiada user xray: folder boleh dibaca, tetapi private key kekal
+        # 600 supaya tidak didedahkan kepada semua user.
+        chown -R root:root "$xray_dir" 2>/dev/null || true
+        find "$xray_dir" -type d -exec chmod 755 {} + 2>/dev/null || true
+        find "$xray_dir" -type f -exec chmod 644 {} + 2>/dev/null || true
+        find "$xray_dir" -type f \( -name '*.key' -o -name '*.pem' \) \
+            -exec chmod 600 {} + 2>/dev/null || true
+    fi
+}
+
+normalize_logs() {
+    id -u xray >/dev/null 2>&1 || return 0
+    local grp
+    grp=$(id -gn xray 2>/dev/null) || grp=xray
+    mkdir -p "$xray_log_dir" 2>/dev/null || return 0
+    strip_acl "$xray_log_dir"
+    chown -R "xray:$grp" "$xray_log_dir" 2>/dev/null || true
+    chmod 755 "$xray_log_dir" 2>/dev/null || true
+    find "$xray_log_dir" -type f -exec chmod 640 {} + 2>/dev/null || true
+}
+# <<< bantuan pemulihan <<<
 
 read_domain() {
     if [[ -f "$1" ]]; then
@@ -238,27 +326,104 @@ cp -r "$backup_dir/xray/." "$xray_dir/" || exit 1
 if [[ "$(read_domain "$xray_dir/domain")" != "$new_domain" ]]; then
     printf '%s\n' "$new_domain" > "$xray_dir/domain" || exit 1
 fi
+normalize_xray
 if [[ -d "$backup_dir/configlist" ]]; then
     mkdir -p "$configlist_dir" || exit 1
     cp -r "$backup_dir/configlist/." "$configlist_dir/" || exit 1
 fi
-for item in crontab cron.d shadow gshadow passwd group; do
+normalize_logs
+for item in crontab cron.d; do
     [[ ! -e "$backup_dir/$item" ]] || cp -r "$backup_dir/$item" /etc/ || exit 1
 done
+
+# Fail akaun sistem hanya dipulihkan bila diminta secara eksplisit.
+# Menimpanya boleh menukar UID/GID (contoh: xray 985 -> 990) dan
+# menghilangkan user servis yang dicipta oleh imej VPS baru.
+if [[ $WITH_ACCOUNTS -eq 1 ]]; then
+    for item in shadow gshadow passwd group; do
+        [[ ! -e "$backup_dir/$item" ]] || cp -r "$backup_dir/$item" /etc/ || exit 1
+    done
+    echo -e "[ ${orange}AMARAN${NC} ] passwd/shadow/group dipulihkan (--with-accounts)."
+else
+    echo -e "[ ${green}INFO${NC} ] passwd/shadow/group asal VPS TIDAK disentuh."
+fi
 if [[ -d "$backup_dir/public_html" ]]; then
     mkdir -p /home/vps || exit 1
     cp -a "$backup_dir/public_html/." /home/vps/public_html/ || exit 1
 fi
 echo ""
-echo -e "[ ${green}INFO${NC} ] VPS Data Restore Complete !"
-echo ""
-echo -e "[ ${green}INFO${NC} ] Back to menu . . . "
+echo -e "[ ${green}INFO${NC} ] Data dipulihkan — menyemak servis . . ."
+
+# Simpan laporan ke fail log supaya kegagalan servis masih boleh disemak
+# walaupun skrin panel dibersihkan selepas ini.
+report_log=/var/log/vps-restore.log
+if : >>"$report_log" 2>/dev/null; then
+    echo "===== $(date '+%F %T') restore =====" >>"$report_log"
+else
+    report_log=""
+fi
+
+# Uji config xray dahulu, supaya kegagalan dilihat di sini dan bukan
+# sekadar senyap dalam panel. Ujian dijalankan selepas permission dibetulkan.
+run_service_checks() {
+xray_test_ok=1
+if [[ -f "$xray_dir/config.json" ]] && command -v xray >/dev/null 2>&1; then
+    if xray_out=$(xray -test -config "$xray_dir/config.json" 2>&1); then
+        echo "  xray config: OK"
+    else
+        xray_test_ok=0
+        echo -e "[ ${red}RALAT${NC} ] config xray gagal diuji:"
+        printf '%s\n' "$xray_out" | tail -n 4 | sed 's/^/    /'
+        echo "  Servis xray tidak akan dimulakan semula sehingga config dibetulkan."
+    fi
+else
+    echo "  xray atau config.json tiada — ujian dilangkau."
+fi
+
+svc_failed=0
 for svc in nginx xray.service xray@none.service xray@vless.service \
            xray@vnone.service xray@trojanws.service xray@trnone.service \
            xray@xtrojan.service xray@trojan.service; do
-    systemctl restart "$svc" >/dev/null 2>&1 || true
+    if ! systemctl cat "$svc" >/dev/null 2>&1; then
+        printf '  %-26s %s\n' "$svc" "tiada"
+        continue
+    fi
+    if [[ $xray_test_ok -eq 0 && "$svc" == xray* ]]; then
+        printf '  %-26s %s\n' "$svc" "DILANGKAU (config gagal)"
+        continue
+    fi
+    systemctl restart "$svc" >/dev/null 2>&1
+    state=$(systemctl is-active "$svc" 2>/dev/null)
+    if [[ "$state" == "active" ]]; then
+        printf '  %-26s %s\n' "$svc" "OK"
+    else
+        printf '  %-26s %s\n' "$svc" "GAGAL ($state)"
+        journalctl -u "$svc" -n 3 --no-pager 2>/dev/null | tail -n 3 | sed 's/^/      /'
+        svc_failed=$((svc_failed + 1))
+    fi
 done
-service cron restart >/dev/null 2>&1 || true
-sleep 5
+
+if systemctl cat cron.service >/dev/null 2>&1; then
+    systemctl restart cron >/dev/null 2>&1
+    printf '  %-26s %s\n' "cron" "$(systemctl is-active cron 2>/dev/null)"
+fi
+
+echo ""
+if [[ $xray_test_ok -eq 0 ]]; then
+    echo -e "[ ${red}RALAT${NC} ] Config xray gagal diuji; servis xray tidak dimulakan."
+    echo "  Betulkan config dahulu, kemudian: systemctl restart xray"
+elif [[ $svc_failed -gt 0 ]]; then
+    echo -e "[ ${orange}AMARAN${NC} ] $svc_failed servis gagal dimulakan."
+    echo "  Semak: journalctl -u <nama-servis> -n 20 --no-pager"
+else
+    echo -e "[ ${green}INFO${NC} ] Semua servis berjaya dimulakan."
+fi
+}
+
+if [[ -n "$report_log" ]]; then
+    run_service_checks 2>&1 | tee -a "$report_log"
+else
+    run_service_checks
+fi
+[[ -n "$report_log" ]] && echo "  Log: $report_log"
 command -v system >/dev/null 2>&1 && system
-clear
