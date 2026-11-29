@@ -253,6 +253,49 @@ normalize_logs() {
     chmod 755 "$xray_log_dir" 2>/dev/null || true
     find "$xray_log_dir" -type f -exec chmod 640 {} + 2>/dev/null || true
 }
+# Pulihkan unit systemd timer + logrotate, jika backup menyertakannya.
+# ExecStart ditulis semula kepada lokasi skrip backup sebenar pada VPS ini.
+restore_units() {
+    local unit_src="$backup_dir/systemd" unit dst script
+    local unit_dir="${RESTORE_UNIT_DIR:-/etc/systemd/system}"
+    local lr_dir="${RESTORE_LOGROTATE_DIR:-/etc/logrotate.d}"
+    [[ -d "$unit_src" ]] || return 0
+
+    script="${RESTORE_BACKUP_SCRIPT:-}"
+    if [[ -z "$script" ]]; then
+        for candidate in /usr/bin/backup /usr/local/bin/backup \
+                         /usr/local/sbin/backup /root/backup; do
+            [[ -f "$candidate" ]] && { script="$candidate"; break; }
+        done
+    fi
+
+    local restored=0
+    for unit in vps-backup.service vps-backup.timer; do
+        [[ -f "$unit_src/$unit" ]] || continue
+        dst="$unit_dir/$unit"
+        if [[ "$unit" == *.service && -n "$script" ]]; then
+            sed "s|^ExecStart=.*|ExecStart=/usr/bin/env bash $script|" \
+                "$unit_src/$unit" > "$dst" || return 1
+        else
+            cp -a "$unit_src/$unit" "$dst" || return 1
+        fi
+        chmod 644 "$dst" 2>/dev/null || true
+        restored=1
+    done
+
+    if [[ -f "$backup_dir/logrotate/vps-backup" ]]; then
+        mkdir -p "$lr_dir" 2>/dev/null || true
+        cp -a "$backup_dir/logrotate/vps-backup" "$lr_dir/vps-backup" 2>/dev/null || true
+    fi
+
+    if [[ $restored -eq 1 ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable --now vps-backup.timer >/dev/null 2>&1 || true
+        echo -e "[ ${green}INFO${NC} ] Unit vps-backup.timer dipulihkan dan diaktifkan."
+        [[ -n "$script" ]] || \
+            echo -e "[ ${orange}AMARAN${NC} ] Skrip backup tidak dijumpai; semak ExecStart unit."
+    fi
+}
 # <<< bantuan pemulihan <<<
 
 read_domain() {
@@ -347,6 +390,7 @@ if [[ $WITH_ACCOUNTS -eq 1 ]]; then
 else
     echo -e "[ ${green}INFO${NC} ] passwd/shadow/group asal VPS TIDAK disentuh."
 fi
+restore_units
 if [[ -d "$backup_dir/public_html" ]]; then
     mkdir -p /home/vps || exit 1
     cp -a "$backup_dir/public_html/." /home/vps/public_html/ || exit 1
