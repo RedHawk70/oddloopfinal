@@ -12,7 +12,7 @@ green='\e[0;32m'
 purple='\e[0;35m'
 orange='\e[0;33m'
 NC='\e[0m'
-clear
+[[ -n "${TERM:-}" ]] && command -v clear >/dev/null 2>&1 && clear 2>/dev/null || true
 echo -e "[ ${green}INFO${NC} ] Menentukan IP VPS . . . "
 
 # Ambil IP awam. Jangan mati senyap jika internet/DNS terganggu:
@@ -78,16 +78,30 @@ zip -qr "$archive" backup || exit 1
 # =========================================
 command -v rclone >/dev/null 2>&1 || { echo "rclone tidak dipasang." >&2; exit 1; }
 
-conf_file="${RCLONE_CONFIG:-$HOME/.config/rclone/rclone.conf}"
-if [[ ! -r "$conf_file" ]]; then
+# Cari rclone.conf walaupun HOME kosong (contoh bila dijalankan oleh
+# systemd tanpa Environment=HOME=/root).
+conf_file=""
+conf_candidates=()
+[[ -n "${RCLONE_CONFIG:-}" ]] && conf_candidates+=("$RCLONE_CONFIG")
+[[ -n "${HOME:-}" ]] && conf_candidates+=("$HOME/.config/rclone/rclone.conf")
+conf_candidates+=(/root/.config/rclone/rclone.conf /etc/rclone.conf)
+for candidate in "${conf_candidates[@]}"; do
+    if [[ -r "$candidate" ]]; then
+        conf_file="$candidate"
+        break
+    fi
+done
+if [[ -z "$conf_file" ]] && command -v rclone >/dev/null 2>&1; then
     conf_file=$(rclone config file 2>/dev/null \
         | sed -n 's/^Configuration file is stored at:[[:space:]]*//p' \
         | head -n 1)
 fi
-[[ -n "$conf_file" && -r "$conf_file" ]] || {
-    echo "rclone.conf tidak dijumpai. Jalankan: rclone config" >&2
+if [[ -z "$conf_file" || ! -r "$conf_file" ]]; then
+    echo "rclone.conf tidak dijumpai (HOME=${HOME:-<kosong>})." >&2
+    echo "Cuba: rclone config file   atau set RCLONE_CONFIG=/path/rclone.conf" >&2
+    echo "Jika dijalankan oleh systemd, tambah: Environment=HOME=/root" >&2
     exit 1
-}
+fi
 
 # Baca [nama remote] dan baris "type = ..." daripada fail konfigurasi.
 # Hasil: satu baris "nama<TAB>jenis" bagi setiap remote yang lengkap.
@@ -267,7 +281,7 @@ make_link() {
     printf '%s' "$link"
 }
 
-clear
+[[ -n "${TERM:-}" ]] && command -v clear >/dev/null 2>&1 && clear 2>/dev/null || true
 echo -e "\\033[1;37mVPS Data Backup By NiLphreakz\\033[0m
 \\033[1;37mTelegram : https://t.me/NiLphreakz / @NiLphreakz\\033[0m"
 echo ""
