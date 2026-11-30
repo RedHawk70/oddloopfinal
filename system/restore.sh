@@ -374,6 +374,11 @@ if [[ -d "$backup_dir/configlist" ]]; then
     mkdir -p "$configlist_dir" || exit 1
     cp -r "$backup_dir/configlist/." "$configlist_dir/" || exit 1
 fi
+# Pulihkan nota akaun (termasuk yang asalnya symlink dalam configlist).
+if [[ -d "$backup_dir/xray-notes" ]]; then
+    cp -a "$backup_dir/xray-notes/." "${RESTORE_XRAY_ETC:-/etc/xray}/" || exit 1
+    echo -e "[ ${green}INFO${NC} ] Nota akaun dipulihkan."
+fi
 normalize_logs
 for item in crontab cron.d; do
     [[ ! -e "$backup_dir/$item" ]] || cp -r "$backup_dir/$item" /etc/ || exit 1
