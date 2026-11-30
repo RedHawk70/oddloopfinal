@@ -126,6 +126,7 @@ build_service() {
     echo "[Service]"
     echo "Type=oneshot"
     echo "UMask=0077"
+    echo "Environment=HOME=/root"
     if [[ $use_append -eq 1 ]]; then
         echo "ExecStart=/usr/bin/env bash \"${SCRIPT_PATH}\""
         echo "StandardOutput=append:${LOG}"
