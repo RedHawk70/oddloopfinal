@@ -12,6 +12,7 @@ green='\e[0;32m'
 purple='\e[0;35m'
 orange='\e[0;33m'
 NC='\e[0m'
+xray_etc_dir=${XRAY_ETC_DIR:-/etc/xray}
 [[ -n "${TERM:-}" ]] && command -v clear >/dev/null 2>&1 && clear 2>/dev/null || true
 echo -e "[ ${green}INFO${NC} ] Menentukan IP VPS . . . "
 
@@ -43,8 +44,24 @@ cd "$workdir" || exit 1
 mkdir backup || exit 1
 echo -e "[ ${green}INFO${NC} ] Backup SSH & XRAY Account . . . "
 cp -r /usr/local/etc/xray backup/xray || exit 1
-if [[ -d /etc/xray/configlist ]]; then
-    cp -r /etc/xray/configlist backup/configlist || exit 1
+if [[ -d "$xray_etc_dir/configlist" ]]; then
+    cp -r "$xray_etc_dir/configlist" backup/configlist || exit 1
+fi
+
+# Nota akaun kadang disimpan sebagai fail berasingan (cth. /etc/xray/note)
+# atau sebagai symlink dalam configlist. `cp -r` menyalin symlink sebagai
+# symlink, jadi selepas restore ia boleh jadi pautan rosak. Di sini kita
+# salin nota secara "dereference" ke folder berasingan.
+note_count=0
+while IFS= read -r -d '' item; do
+    rel="${item#"$xray_etc_dir"/}"
+    mkdir -p "backup/xray-notes/$(dirname "$rel")" || exit 1
+    cp -aL "$item" "backup/xray-notes/$rel" || exit 1
+    note_count=$((note_count + 1))
+done < <(find "$xray_etc_dir" -mindepth 1 -maxdepth 3 \
+    \( -iname '*note*' -o -iname '*catatan*' \) -print0 2>/dev/null)
+if [[ $note_count -gt 0 ]]; then
+    echo -e "[ ${green}INFO${NC} ] Nota akaun disertakan ($note_count item)."
 fi
 if [[ -s backup/xray/domain ]]; then
     domain=$(awk 'NR == 1 {print $1}' backup/xray/domain | tr -d '\r')
