@@ -75,6 +75,31 @@ fi
 [[ ! -d /home/vps/public_html ]] || cp -r /home/vps/public_html backup/public_html || exit 1
 cp /etc/shadow /etc/gshadow /etc/passwd /etc/group backup/ || exit 1
 
+# Sertakan state bot xraay-bot: nota umum (note.txt), nota per-config
+# (config-notes.json) dan config bot (/etc/xraay-bot/config.json).
+# Bot simpan nota di /var/lib/xraay-bot sebab service guna ProtectSystem=full;
+# tanpa blok ini semua note hilang selepas restore (configlist tetap pulih).
+bot_state_dir=${XRAY_BOT_STATE_DIR:-/var/lib/xraay-bot}
+bot_conf_dir=${XRAY_BOT_CONF_DIR:-/etc/xraay-bot}
+bot_notes=0
+if [[ -d "$bot_state_dir" ]]; then
+    mkdir -p backup/xraay-bot/state || exit 1
+    cp -aL "$bot_state_dir/." backup/xraay-bot/state/ || exit 1
+    if [[ -s "$bot_state_dir/note.txt" ]]; then
+        bot_notes=$((bot_notes + 1))
+    fi
+    if [[ -s "$bot_state_dir/config-notes.json" ]]; then
+        bot_notes=$((bot_notes + 1))
+    fi
+fi
+if [[ -d "$bot_conf_dir" ]]; then
+    mkdir -p backup/xraay-bot/conf || exit 1
+    cp -aL "$bot_conf_dir/." backup/xraay-bot/conf/ || exit 1
+fi
+if [[ -d backup/xraay-bot ]]; then
+    echo -e "[ ${green}INFO${NC} ] State bot xraay-bot disertakan ($bot_notes fail nota)."
+fi
+
 # Sertakan unit systemd timer dan logrotate supaya VPS baru boleh terus
 # menjadualkan backup selepas restore (dulu unit ini tertinggal).
 mkdir -p backup/systemd backup/logrotate || exit 1
