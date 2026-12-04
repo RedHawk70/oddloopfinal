@@ -379,6 +379,33 @@ if [[ -d "$backup_dir/xray-notes" ]]; then
     cp -a "$backup_dir/xray-notes/." "${RESTORE_XRAY_ETC:-/etc/xray}/" || exit 1
     echo -e "[ ${green}INFO${NC} ] Nota akaun dipulihkan."
 fi
+# Pulihkan state bot xraay-bot ke lokasi yang bot benar-benar baca:
+#   /var/lib/xraay-bot/note.txt          (note umum)
+#   /var/lib/xraay-bot/config-notes.json (note per-config)
+#   /etc/xraay-bot/config.json           (token, admin_ids, note_file)
+# Backup lama tanpa folder ini dilangkau tanpa gagal (serasi ke belakang).
+bot_state_dir=${RESTORE_BOT_STATE_DIR:-/var/lib/xraay-bot}
+bot_conf_dir=${RESTORE_BOT_CONF_DIR:-/etc/xraay-bot}
+if [[ -d "$backup_dir/xraay-bot/state" ]]; then
+    mkdir -p "$bot_state_dir" || exit 1
+    cp -a "$backup_dir/xraay-bot/state/." "$bot_state_dir/" || exit 1
+    chown -R root:root "$bot_state_dir" 2>/dev/null || true
+    find "$bot_state_dir" -type d -exec chmod 755 {} + 2>/dev/null || true
+    find "$bot_state_dir" -type f -exec chmod 600 {} + 2>/dev/null || true
+    if [[ -s "$bot_state_dir/note.txt" || -s "$bot_state_dir/config-notes.json" ]]; then
+        echo -e "[ ${green}INFO${NC} ] Nota bot (note.txt + config-notes.json) dipulihkan."
+    fi
+fi
+if [[ -d "$backup_dir/xraay-bot/conf" ]]; then
+    mkdir -p "$bot_conf_dir" || exit 1
+    cp -a "$backup_dir/xraay-bot/conf/." "$bot_conf_dir/" || exit 1
+    chown -R root:root "$bot_conf_dir" 2>/dev/null || true
+    chmod 700 "$bot_conf_dir" 2>/dev/null || true
+    find "$bot_conf_dir" -type f -exec chmod 600 {} + 2>/dev/null || true
+    if [[ -s "$bot_conf_dir/config.json" ]]; then
+        echo -e "[ ${green}INFO${NC} ] Config bot (config.json) dipulihkan."
+    fi
+fi
 normalize_logs
 for item in crontab cron.d; do
     [[ ! -e "$backup_dir/$item" ]] || cp -r "$backup_dir/$item" /etc/ || exit 1
