@@ -2019,24 +2019,12 @@ upgradenone="$(cat ~/log-install.txt | grep -w "Xray HttpUpgrade None Tls" | cut
 xhttptls="$(cat ~/log-install.txt | grep -w "Xray Vless Xhttp Tls" | cut -d: -f2 | sed 's/ //g')"
 xhttpnone="$(cat ~/log-install.txt | grep -w "Xray Vless Xhttp None Tls" | cut -d: -f2 | sed 's/ //g')"
 
+# suffix name aktif (dipakai secara senyap pada nama akaun)
+suffix_name="$(vless_suffix_get)"
+
 echo -e "  \e[$line═══════════════════════════════════════════════════════\e[m"
 echo -e "  \e[$back_text           \e[30m[\e[$box CREATE USER XRAY VLESS WS TLS\e[30m ]\e[1m           \e[m"
 echo -e "  \e[$line═══════════════════════════════════════════════════════\e[m"
-
-# ============================================================
-# SUFFIX NAME AKTIF
-# ============================================================
-
-suffix_name="$(vless_suffix_get)"
-
-if [[ -n "$suffix_name" ]]; then
-    echo -e "  \e[$number  Suffix Name : _${suffix_name}   (contoh: lkm7 => lkm7_${suffix_name})\e[m"
-else
-    echo -e "  \e[$number  Suffix Name : (tiada)   set di menu ( n )\e[m"
-fi
-
-echo -e "  \e[$line═══════════════════════════════════════════════════════\e[m"
-echo ""
 
 # ============================================================
 # CHECK USERNAME
@@ -2069,10 +2057,6 @@ while true; do
         if [[ "$user" != *"_${suffix_name}" ]]; then
             user="${user}_${suffix_name}"
         fi
-
-        echo ""
-        echo "Suffix Name : _${suffix_name}"
-        echo "Client Name : ${user}"
     fi
 
     # ========================================================
