@@ -30,6 +30,12 @@
  ```html
 wget -O installer.sh https://raw.githubusercontent.com/RedHawk70/oddloopfinal/main/installer.sh && chmod +x installer.sh && sed -i -e 's/\r$//' installer.sh && ./installer.sh
   ```
+
+ 🔰INSTALLER+SUFFIXNAME ( OPTIONAL )🔰
+ 
+ ```html
+wget -O installer2-suffixname.sh https://raw.githubusercontent.com/RedHawk70/oddloopfinal/main/installer2-suffixname.sh.sh && chmod +x installer2-suffixname.sh.sh && sed -i -e 's/\r$//' installer2-suffixname.sh.sh && ./installer2-suffixname.sh.sh
+  ```
   
 
 ## Description :
