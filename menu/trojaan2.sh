@@ -682,6 +682,16 @@ echo -e   "  \e[$back_text          \e[30m[\e[$box CREATE USER XRAY TROJAN WS\e[
 echo -e   "  \e[$line-------------------------------------------------------\e[m"
 until [[ $user =~ ^[a-zA-Z0-9_]+$ && ${user_EXISTS} == '0' ]]; do
 		read -rp "   Password: " -e user
+
+		# ========================================================
+		# AUTO SUFFIX NAME
+		#
+		# Kalau suffix dah diset di menu ( a ), nama akaun terus
+		# jadi <username>_<suffix>. Nama yang dah berakhir dengan
+		# suffix yang sama tak ditambah lagi (elak nama_sg4_sg4).
+		# ========================================================
+		user="$(suffix_apply_name "$user")"
+
 		user_EXISTS=$(grep -w $user /usr/local/etc/xray/config.json | wc -l)
 
 		if [[ ${user_EXISTS} == '1' ]]; then
@@ -1596,9 +1606,650 @@ config_list_menu () {
 }
 # ============ END CONFIG LIST FEATURE ============
 
+# ============================================================
+# SUFFIX NAME — TROJAN ACCOUNT
+#
+# Satu suffix disimpan kekal dalam /etc/xray/trojan-suffix.
+#
+#   - Akaun baru (menu 1) : nama jadi <username>_<suffix>
+#   - Akaun lama          : ikut ditukar bila suffix diset atau
+#                           ditukar (contoh sg3 -> sg2, bukan
+#                           jadi nama_sg3_sg2)
+#   - Remove Suffix       : hanya kosongkan tetapan, akaun
+#                           sedia ada kekal macam biasa
+#
+# Untuk trojan, nama akaun juga jadi password client, jadi
+# marker (#trx / #trws), password dan email ditukar serentak.
+# ============================================================
+
+SUFFIX_FILE="${SUFFIX_FILE:-/etc/xray/trojan-suffix}"
+XRAY_CONFIG="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
+XRAY_NONE="${XRAY_NONE:-/usr/local/etc/xray/none.json}"
+XRAY_HTML_DIR="${XRAY_HTML_DIR:-/home/vps/public_html}"
+LIMIT_STATE_DIR="${LIMIT_STATE_DIR:-/var/lib/xray-limit}"
+SUFFIX_MARKER="${SUFFIX_MARKER:-#tr(x|ws)}"
+SUFFIX_MENU_NO="${SUFFIX_MENU_NO:-1}"
+SUFFIX_BACKUP_DIR="${SUFFIX_BACKUP_DIR:-/root/xray-suffix-backup/trojan}"
+
+# // Baca suffix semasa (kosong kalau tiada)
+suffix_get() {
+    [ -f "$SUFFIX_FILE" ] || return 0
+    head -n 1 "$SUFFIX_FILE" 2>/dev/null | tr -d ' \t\r\n' | sed 's/^_*//; s/_*$//'
+}
+
+# // Simpan suffix
+suffix_set() {
+    mkdir -p "$(dirname "$SUFFIX_FILE")" 2>/dev/null
+    printf '%s\n' "$1" > "$SUFFIX_FILE"
+    chmod 600 "$SUFFIX_FILE" 2>/dev/null
+}
+
+# // Buang suffix
+suffix_clear() {
+    rm -f "$SUFFIX_FILE" 2>/dev/null
+}
+
+# // Escape nama untuk regex sed/grep
+suffix_sed_escape() {
+    printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|\/]/\\&/g'
+}
+
+# // Kira marker akaun trojan dalam satu fail config
+suffix_count_marker() {
+    local f="$1" name="$2" en
+    [ -f "$f" ] || { echo 0; return 0; }
+    en="$(suffix_sed_escape "$name")"
+    grep -c -E "^${SUFFIX_MARKER} ${en} " "$f" 2>/dev/null
+}
+
+# // Senarai nama akaun trojan (unik, ikut marker)
+suffix_list_users() {
+    local f
+    local -a files=()
+
+    [ -f "$XRAY_CONFIG" ] && files+=("$XRAY_CONFIG")
+    [ -f "$XRAY_NONE" ]   && files+=("$XRAY_NONE")
+    [ ${#files[@]} -eq 0 ] && return 0
+
+    awk -v re="^${SUFFIX_MARKER}[[:space:]]" '
+    $0 ~ re {
+        u = $2
+        if (u != "" && !(u in seen)) {
+            seen[u] = 1
+            print u
+        }
+    }
+    ' "${files[@]}" 2>/dev/null
+}
+
+# // Senarai id client yang rosak (bukan UUID)
+suffix_bad_ids() {
+    local f="$1"
+    [ -f "$f" ] || return 0
+    grep -E '"email"[[:space:]]*:' "$f" 2>/dev/null \
+    | grep -oE '"id"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' \
+    | sed -E 's/^"id"[[:space:]]*:[[:space:]]*"//; s/"$//' \
+    | while IFS= read -r v; do
+          printf '%s' "$v" | grep -qE '[][{}"\\[:space:],]' && printf '%s\n' "$v"
+      done
+}
+
+# // Tukar marker + password + email satu akaun dalam satu fail config
+#
+#    Password dan email hanya ditukar dalam blok akaun itu sendiri
+#    (baris selepas marker akaun), jadi akaun lain tidak terkesan.
+suffix_rename_in_config() {
+    local f="$1" old="$2" new="$3" tmp
+    [ -f "$f" ] || return 1
+    tmp="$(mktemp)" || return 1
+
+    awk -v m="^${SUFFIX_MARKER}[[:space:]]" -v u="$old" -v n="$new" '
+    function swap(line, from, to,    i) {
+        i = index(line, from)
+        if (i == 0) return line
+        return substr(line, 1, i - 1) to substr(line, i + length(from))
+    }
+    function fix(line, key) {
+        if (line !~ ("\"" key "\"[[:space:]]*:")) return line
+        line = swap(line, "\"" key "\": \"blocked-" u "\"", "\"" key "\": \"blocked-" n "\"")
+        return swap(line, "\"" key "\": \"" u "\"", "\"" key "\": \"" n "\"")
+    }
+    BEGIN { pending = 0 }
+    {
+        if ($0 ~ m) {
+            line = $0
+            if ($2 == u) {
+                line = swap(line, " " u " ", " " n " ")
+                pending = 1
+            } else {
+                pending = 0
+            }
+            print line
+            next
+        }
+
+        if (pending && $0 ~ /"password"[[:space:]]*:|"email"[[:space:]]*:/) {
+            line = fix($0, "password")
+            line = fix(line, "email")
+            print line
+            pending = 0
+            next
+        }
+
+        print
+    }
+    ' "$f" > "$tmp" && cat "$tmp" > "$f"
+    rm -f "$tmp"
+
+    return 0
+}
+
+# // Tukar nama fail txt config client dalam public_html
+suffix_rename_files() {
+    local old="$1" new="$2" f eo
+
+    f="${XRAY_HTML_DIR}/trojanws-${old}.txt"
+    [ -f "$f" ] || return 0
+
+    mv -f "$f" "${XRAY_HTML_DIR}/trojanws-${new}.txt" 2>/dev/null || return 0
+    f="${XRAY_HTML_DIR}/trojanws-${new}.txt"
+    eo="$(suffix_sed_escape "$old")"
+
+    sed -i -E "s/^(Remarks[[:space:]]*:).*/\1 ${new}/; s/^(Key[[:space:]]*:).*/\1 ${new}/" "$f" 2>/dev/null
+    sed -i "s|trojan://${eo}@|trojan://${new}@|g; s|#${eo}\$|#${new}|g" "$f" 2>/dev/null
+
+    return 0
+}
+
+# // Rename satu akaun (tanpa restart)
+#    0 = berjaya, 1 = gagal (pemanggil kena rollback)
+suffix_rename_user() {
+    local old="$1" new="$2"
+    local EO f b_cfg b_none a_cfg a_none
+
+    EO="$(suffix_sed_escape "$old")"
+
+    b_cfg="$(suffix_count_marker "$XRAY_CONFIG" "$old")"
+    b_none="$(suffix_count_marker "$XRAY_NONE" "$old")"
+
+    [ "$b_cfg" = "0" ] && [ "$b_none" = "0" ] && return 1
+
+    for f in "$XRAY_CONFIG" "$XRAY_NONE"; do
+        [ -f "$f" ] || continue
+        suffix_rename_in_config "$f" "$old" "$new"
+    done
+
+    a_cfg="$(suffix_count_marker "$XRAY_CONFIG" "$new")"
+    a_none="$(suffix_count_marker "$XRAY_NONE" "$new")"
+
+    [ "$a_cfg" = "$b_cfg" ] || return 1
+    [ "$a_none" = "$b_none" ] || return 1
+    [ "$(suffix_count_marker "$XRAY_CONFIG" "$old")" = "0" ] || return 1
+    [ "$(suffix_count_marker "$XRAY_NONE" "$old")" = "0" ] || return 1
+
+    # rekod limit IP / quota
+    if [ -f "$LIMIT_DB" ]; then
+        awk -F'|' -v OFS='|' -v u="$old" -v n="$new" '$1==u{$1=n} {print}' \
+            "$LIMIT_DB" > "${LIMIT_DB}.tmp" && mv "${LIMIT_DB}.tmp" "$LIMIT_DB"
+        chmod 600 "$LIMIT_DB" 2>/dev/null
+    fi
+
+    # state enjin limit (breach / snapshot)
+    if [ -f "${LIMIT_STATE_DIR}/breach" ]; then
+        sed -i "s/^${EO}|/${new}|/" "${LIMIT_STATE_DIR}/breach" 2>/dev/null
+    fi
+    for f in "${LIMIT_STATE_DIR}"/*.snap; do
+        [ -f "$f" ] || continue
+        sed -i "s/^${EO}|/${new}|/; s/^blocked-${EO}|/blocked-${new}|/" "$f" 2>/dev/null
+    done
+
+    # fail config client (txt public_html)
+    suffix_rename_files "$old" "$new"
+
+    return 0
+}
+
+# // Tambah suffix pada nama akaun baru
+suffix_apply_name() {
+    local base="$1" s
+
+    s="$(suffix_get)"
+    [[ -z "$base" || -z "$s" ]] && { printf '%s' "$base"; return 0; }
+
+    if [[ "$base" != *"_${s}" ]]; then
+        base="${base}_${s}"
+    fi
+
+    printf '%s' "$base"
+}
+
+# // Restart Xray + semakan keselamatan config
+suffix_restart() {
+    local f bad found=0
+
+    for f in "$XRAY_CONFIG" "$XRAY_NONE"; do
+        [ -f "$f" ] || continue
+        bad="$(suffix_bad_ids "$f")"
+        [ -z "$bad" ] && continue
+
+        found=1
+        echo ""
+        echo "=========================================="
+        echo " RESTART DIBATALKAN — ID CLIENT ROSAK"
+        echo "=========================================="
+        echo " Fail : $f"
+        printf '%s\n' "$bad" | while IFS= read -r v; do
+            echo " ID   : $v"
+        done
+        echo ""
+        echo " Id client tak boleh ada aksara [ ] { } \" , atau ruang."
+        echo "=========================================="
+        echo ""
+    done
+
+    [ "$found" = "1" ] && return 1
+
+    systemctl stop xray >/dev/null 2>&1
+    systemctl stop xray@config >/dev/null 2>&1
+    systemctl start xray >/dev/null 2>&1
+    systemctl start xray@config >/dev/null 2>&1
+    systemctl restart xray@none >/dev/null 2>&1
+
+    return 0
+}
+
+# ============================================================
+# ADD SUFFIX NAME — TROJAN ACCOUNT (SETTING)
+# ============================================================
+menu_suffix () {
+clear
+
+CUR="$(suffix_get)"
+
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+echo -e "  \e[$back_text   \e[30m[\e[$box ADD SUFFIX NAME XRAY TROJAN WS\e[30m ]\e[1m   \e[m"
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+
+if [[ -n "$CUR" ]]; then
+    echo -e "  \e[$number  Suffix semasa : _${CUR}\e[m"
+    echo "  Akaun baru menu ${SUFFIX_MENU_NO} : user  =>  user_${CUR}"
+else
+    echo -e "  \e[$number  Suffix semasa : (tiada)\e[m"
+    echo "  Akaun baru menu ${SUFFIX_MENU_NO} : guna nama asal"
+fi
+
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+echo -e "  \e[$number (1)\e[m \e[$below Set / Change Suffix Name\e[m"
+echo -e "  \e[$number (2)\e[m \e[$below Remove Suffix Name\e[m"
+echo -e "  \e[$number (x)\e[m \e[$below Back to Trojan Menu\e[m"
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+echo ""
+
+read -rp "  Pilih [1/2/x] : " opt
+
+case "$opt" in
+1)
+    echo ""
+
+    # jangan mula rename kalau config dah ada id client rosak
+    BAD_CFG=""
+    for f in "$XRAY_CONFIG" "$XRAY_NONE"; do
+        [ -f "$f" ] || continue
+        b="$(suffix_bad_ids "$f")"
+        [ -n "$b" ] && BAD_CFG="${BAD_CFG}${f}: ${b}"$'\n'
+    done
+
+    if [ -n "$BAD_CFG" ]; then
+        clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text RENAME DIBATALKAN — ID CLIENT ROSAK\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        printf '%s' "$BAD_CFG"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo " Config ada id client yang tak sah (ada aksara [ ] { } \" , atau ruang)."
+        echo " Xray akan gagal start kalau direstart."
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu Trojan"
+        exec trojaan
+    fi
+
+    mapfile -t ALL_USERS < <(suffix_list_users)
+
+    NEW=""
+    while true; do
+        read -rp "  Suffix name (Example : sg4) : " NEW
+
+        # buang underscore di depan supaya tidak jadi nama__suffix
+        NEW="${NEW#_}"
+
+        if [[ -z "$NEW" ]]; then
+            echo "  Suffix tidak boleh kosong."
+            continue
+        fi
+
+        if ! [[ "$NEW" =~ ^[a-zA-Z0-9_]+$ ]]; then
+            echo "  Suffix tidak sah. Guna huruf, nombor dan underscore sahaja."
+            continue
+        fi
+
+        break
+    done
+
+    # tiada akaun sedia ada — cuma simpan tetapan
+    if [[ ${#ALL_USERS[@]} -eq 0 ]]; then
+        suffix_set "$NEW"
+        clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text SUFFIX NAME DISIMPAN\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Suffix      : _${NEW}"
+        echo "  Contoh nama : user  =>  user_${NEW}"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo "  Tiada akaun sedia ada untuk ditukar."
+        echo "  Akaun baru di menu ${SUFFIX_MENU_NO} akan guna nama <username>_${NEW}."
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu Trojan"
+        exec trojaan
+    fi
+
+    # ========================================================
+    # SUSUN RANCANGAN RENAME
+    #
+    # Suffix lama dibuang dulu (kalau ada), lepas tu suffix
+    # baru ditambah. Jadi sg3 -> sg2 jadi nama_sg2, bukan
+    # nama_sg3_sg2.
+    # ========================================================
+
+    declare -A FINAL_OF=()
+    declare -A USED_FINAL=()
+    declare -A TROJAN_ALL=()
+
+    CHANGE_FROM=()
+    CHANGE_TO=()
+    SAME_COUNT=0
+    CONFLICT=()
+
+    for n in "${ALL_USERS[@]}"; do
+        TROJAN_ALL["$n"]=1
+    done
+
+    for n in "${ALL_USERS[@]}"; do
+        base="$n"
+
+        if [[ -n "$CUR" && "$n" == *"_${CUR}" ]]; then
+            base="${n%_${CUR}}"
+        fi
+
+        if [[ "$base" == *"_${NEW}" ]]; then
+            target="$base"
+        else
+            target="${base}_${NEW}"
+        fi
+
+        FINAL_OF["$n"]="$target"
+    done
+
+    # nama akhir mesti unik antara akaun trojan
+    for n in "${ALL_USERS[@]}"; do
+        target="${FINAL_OF[$n]}"
+
+        if [[ -n "${USED_FINAL[$target]:-}" ]]; then
+            CONFLICT+=("${n}  ->  ${target}   (nama akhir sama dengan akaun ${USED_FINAL[$target]})")
+        else
+            USED_FINAL["$target"]="$n"
+        fi
+    done
+
+    # nama akhir tak boleh langgar akaun lain
+    for n in "${ALL_USERS[@]}"; do
+        target="${FINAL_OF[$n]}"
+        [[ "$target" == "$n" ]] && continue
+
+        EN="$(suffix_sed_escape "$target")"
+
+        if [[ -z "${TROJAN_ALL[$target]:-}" ]]; then
+            if grep -q "\"email\": \"${EN}\"" "$XRAY_CONFIG" 2>/dev/null \
+               || grep -q "\"email\": \"blocked-${EN}\"" "$XRAY_CONFIG" 2>/dev/null \
+               || grep -q "\"email\": \"${EN}\"" "$XRAY_NONE" 2>/dev/null \
+               || grep -q "\"email\": \"blocked-${EN}\"" "$XRAY_NONE" 2>/dev/null \
+               || grep -q "\"password\": \"${EN}\"" "$XRAY_CONFIG" 2>/dev/null \
+               || grep -q "\"password\": \"${EN}\"" "$XRAY_NONE" 2>/dev/null
+            then
+                CONFLICT+=("${n}  ->  ${target}   (nama dipakai akaun lain)")
+            fi
+        fi
+    done
+
+    for n in "${ALL_USERS[@]}"; do
+        target="${FINAL_OF[$n]}"
+        if [[ "$target" == "$n" ]]; then
+            SAME_COUNT=$((SAME_COUNT + 1))
+        else
+            CHANGE_FROM+=("$n")
+            CHANGE_TO+=("$target")
+        fi
+    done
+
+    # ========================================================
+    # PAPAR RINGKASAN SEBELUM RENAME
+    # ========================================================
+
+    clear
+
+    if [[ ${#CONFLICT[@]} -gt 0 ]]; then
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text RENAME DIBATALKAN — ADA PERTINDIHAN NAMA\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        for c in "${CONFLICT[@]}"; do
+            echo "  $c"
+        done
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo " Tiada perubahan dibuat dan suffix tidak disimpan."
+        echo " Sila pilih suffix lain atau selesaikan pertindihan dahulu."
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu Trojan"
+        exec trojaan
+    fi
+
+    echo ""
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo -e "  \e[$back_text RINGKASAN PERUBAHAN SUFFIX NAME\e[m"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo "  Suffix lama : ${CUR:-(tiada)}"
+    echo "  Suffix baru : ${NEW}"
+    echo "  Akaun Trojan : ${#ALL_USERS[@]}"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+        echo ""
+        echo "  Akaun yang akan ditukar (${#CHANGE_FROM[@]}):"
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            echo "   $((i+1))) ${CHANGE_FROM[$i]}  ->  ${CHANGE_TO[$i]}"
+        done
+    else
+        echo ""
+        echo "  Tiada akaun sedia ada yang perlu ditukar."
+    fi
+
+    if [[ $SAME_COUNT -gt 0 ]]; then
+        echo ""
+        echo "  Tanpa perubahan : ${SAME_COUNT} akaun"
+    fi
+
+    echo ""
+    read -rp "  Teruskan? [y/N] : " CONFIRM
+
+    case "$CONFIRM" in
+        y|Y) ;;
+        *)
+            echo ""
+            echo "  Dibatalkan. Tiada perubahan dibuat."
+            echo ""
+            read -n 1 -s -r -p "Press any key to back on menu Trojan"
+            exec trojaan
+            ;;
+    esac
+
+    # ========================================================
+    # BACKUP + RENAME
+    # ========================================================
+
+    BK_DIR=""
+    FAILED=0
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+
+        BK_DIR="${SUFFIX_BACKUP_DIR}/$(date +%Y%m%d%H%M%S)"
+        mkdir -p "$BK_DIR/public_html" 2>/dev/null
+        mkdir -p "$BK_DIR/xray-limit" 2>/dev/null
+
+        [ -f "$XRAY_CONFIG" ] && cp -a "$XRAY_CONFIG" "$BK_DIR/config.json" 2>/dev/null
+        [ -f "$XRAY_NONE" ]   && cp -a "$XRAY_NONE" "$BK_DIR/none.json" 2>/dev/null
+        [ -f "$LIMIT_DB" ]    && cp -a "$LIMIT_DB" "$BK_DIR/limit.db" 2>/dev/null
+        [ -d "$LIMIT_STATE_DIR" ] && cp -a "${LIMIT_STATE_DIR}/." "$BK_DIR/xray-limit/" 2>/dev/null
+
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            old="${CHANGE_FROM[$i]}"
+            if [ -f "${XRAY_HTML_DIR}/trojanws-${old}.txt" ]; then
+                cp -a "${XRAY_HTML_DIR}/trojanws-${old}.txt" \
+                      "$BK_DIR/public_html/trojanws-${old}.txt" 2>/dev/null
+            fi
+        done
+
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            if ! suffix_rename_user "${CHANGE_FROM[$i]}" "${CHANGE_TO[$i]}"; then
+                FAILED=1
+                break
+            fi
+        done
+
+    fi
+
+    # ========================================================
+    # ROLLBACK KALAU GAGAL
+    # ========================================================
+
+    if [[ "$FAILED" == "1" ]]; then
+
+        [ -f "$BK_DIR/config.json" ] && cp -a "$BK_DIR/config.json" "$XRAY_CONFIG" 2>/dev/null
+        [ -f "$BK_DIR/none.json" ]   && cp -a "$BK_DIR/none.json" "$XRAY_NONE" 2>/dev/null
+        [ -f "$BK_DIR/limit.db" ]    && cp -a "$BK_DIR/limit.db" "$LIMIT_DB" 2>/dev/null
+        [ -d "$BK_DIR/xray-limit" ]  && cp -a "$BK_DIR/xray-limit/." "$LIMIT_STATE_DIR/" 2>/dev/null
+
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            old="${CHANGE_FROM[$i]}"
+            new="${CHANGE_TO[$i]}"
+            if [ -f "$BK_DIR/public_html/trojanws-${old}.txt" ]; then
+                rm -f "${XRAY_HTML_DIR}/trojanws-${new}.txt"
+                cp -a "$BK_DIR/public_html/trojanws-${old}.txt" \
+                      "${XRAY_HTML_DIR}/trojanws-${old}.txt" 2>/dev/null
+            fi
+        done
+
+        clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text ERROR: RENAME GAGAL — CONFIG DIPULIHKAN\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Struktur akaun tidak lengkap."
+        echo "  Semua config dikembalikan ke keadaan asal."
+        echo "  Xray TIDAK direstart dan suffix TIDAK disimpan."
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu Trojan"
+        exec trojaan
+    fi
+
+    # ========================================================
+    # SIMPAN SUFFIX + RESTART
+    # ========================================================
+
+    suffix_set "$NEW"
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+        suffix_restart
+    fi
+
+    clear
+    echo ""
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo -e "  \e[$back_text SUFFIX NAME DISIMPAN\e[m"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo "  Suffix      : _${NEW}"
+    echo "  Contoh nama : user  =>  user_${NEW}"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+        echo "  Akaun ditukar : ${#CHANGE_FROM[@]}"
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            echo "   - ${CHANGE_FROM[$i]}  ->  ${CHANGE_TO[$i]}"
+        done
+    else
+        echo "  Akaun ditukar : 0"
+    fi
+
+    if [[ $SAME_COUNT -gt 0 ]]; then
+        echo "  Tanpa perubahan : ${SAME_COUNT} akaun"
+    fi
+
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo ""
+    echo " Akaun baru di menu ${SUFFIX_MENU_NO} akan guna nama <username>_${NEW}."
+    [[ -n "$BK_DIR" ]] && echo " Backup config : $BK_DIR"
+    echo ""
+    ;;
+
+2)
+    clear
+
+    if [[ -z "$CUR" ]]; then
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Tiada suffix untuk dibuang."
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+    else
+        suffix_clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text SUFFIX NAME DIBUANG\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Suffix lama : _${CUR}"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo "  Akaun baru di menu ${SUFFIX_MENU_NO} akan guna nama asal (tanpa suffix)."
+        echo "  Akaun yang dah dicipta tidak dinamakan semula."
+        echo ""
+    fi
+    ;;
+
+x|X)
+    exec trojaan
+    ;;
+
+*)
+    echo ""
+    echo "  Pilihan tidak sah."
+    sleep 1
+    exec trojaan
+    ;;
+esac
+
+read -n 1 -s -r -p "Press any key to back on menu Trojan"
+
+exec trojaan
+}
+
 # MENU TROJAN
 clear
 echo -e ""
+menu_suffix_active="$(suffix_get)"
 echo -e "   \e[$line----------------------------------------\e[m"
 echo -e "   \e[$back_text          \e[30m-[\e[$box TROJAN WS TLS\e[30m ]-           \e[m"
 echo -e "   \e[$line----------------------------------------\e[m"
@@ -1607,13 +2258,14 @@ echo -e "   \e[$number (•2)\e[m \e[$below Trial Trojan WS TLS Account\e[m"
 echo -e "   \e[$number (•3)\e[m \e[$below Deleting Trojan WS TLS Account\e[m"
 echo -e "   \e[$number (•4)\e[m \e[$below Renew Xray Trojan WS TLS Account\e[m"
 echo -e "   \e[$number (•5)\e[m \e[$below Show Config Trojan WS TLS Account\e[m"
+echo -e "   \e[$number ( a)\e[m \e[$below Add Suffix Name Trojan Account\e[m \e[$below ${menu_suffix_active:+[$menu_suffix_active]}\e[m"
 echo -e ""
 echo -e "   \e[$number    >> Total :\e[m \e[$below ${total2} Client\e[m"
 echo -e "   \e[$line----------------------------------------\e[m"
 echo -e "   \e[$back_text \e[$box x)   MENU                             \e[m"
 echo -e "   \e[$line----------------------------------------\e[m"
 echo -e "\e[$line"
-read -rp "      Please Input Number  [1-12 or x] :  "  num
+read -rp "      Please Input Number  [1-5, a or x] :  "  num
 echo -e ""
 if [[ "$num" = "1" ]]; then
 menu1
@@ -1625,6 +2277,8 @@ elif [[ "$num" = "4" ]]; then
 menu4
 elif [[ "$num" = "5" ]]; then
 menu5
+elif [[ "$num" = "a" || "$num" = "A" ]]; then
+menu_suffix
 elif [[ "$num" = "x" ]]; then
 menu
 else
