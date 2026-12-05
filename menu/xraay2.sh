@@ -674,6 +674,126 @@ XRAYLIMITENGINE
 limit_engine_ensure
 
 # // FUCTION ADD USER
+# ============================================================
+# SAHKAN UUID / ID CLIENT XRAY
+#
+# UUID mesti format 8-4-4-4-12 (atau 32 hex untuk ID lama).
+# Input yang tersalah tampal (contoh: ["uuid"] atau "uuid")
+# dibersihkan dulu. Id yang ada aksara [ ] { } " , atau ruang
+# akan buat Xray gagal start:
+#   encoding/hex: invalid byte: U+005B '['
+# ============================================================
+
+uuid_clean() {
+    local v="$1"
+    v="${v//\\/}"
+    v="${v//\[/}"
+    v="${v//\]/}"
+    v="${v//\"/}"
+    v="${v//\{/}"
+    v="${v//\}/}"
+    v="${v//,/}"
+    v="${v// /}"
+    v="${v//$'\t'/}"
+    v="${v//$'\r'/}"
+    v="${v//$'\n'/}"
+    printf '%s' "$v"
+}
+
+uuid_valid() {
+    [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] && return 0
+    [[ "$1" =~ ^[0-9a-fA-F]{32}$ ]] && return 0
+    return 1
+}
+
+# // Senarai id client yang ada aksara rosak (bukan UUID)
+xray_bad_ids() {
+    local f="$1"
+    [ -f "$f" ] || return 0
+    grep -E '"email"[[:space:]]*:' "$f" 2>/dev/null \
+    | grep -oE '"id"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' \
+    | sed -E 's/^"id"[[:space:]]*:[[:space:]]*"//; s/"$//' \
+    | while IFS= read -r v; do
+          printf '%s' "$v" | grep -qE '[][{}"\\[:space:],]' && printf '%s\n' "$v"
+      done
+}
+
+# // Padam blok client ikut marker + nama
+#    Tak guna tarikh/uuid dalam alamat sed, jadi medan marker
+#    yang rosak (contoh uuid "[" atau tarikh kosong) tak buat
+#    sed gagal dengan "unterminated address regex".
+xray_marker_delete() {
+    local f="$1" marker="$2" name="$3" tmp
+    [ -f "$f" ] || return 0
+    tmp="$(mktemp)" || return 1
+    awk -v m="$marker" -v u="$name" '
+        BEGIN { skip = 0 }
+        {
+            if (!skip) {
+                if ($1 == m && $2 == u) { skip = 1; next }
+                print; next
+            }
+            if ($0 ~ /^},/) { skip = 0; next }
+            if ($0 ~ /^#/ || $0 ~ /^\{/ || $0 ~ /^[[:space:]]*[\]\}]/) { skip = 0; print; next }
+            next
+        }
+    ' "$f" > "$tmp" && cat "$tmp" > "$f"
+    rm -f "$tmp"
+}
+
+# // Tukar tarikh expired pada marker client ikut nama
+xray_marker_setexp() {
+    local f="$1" marker="$2" name="$3" newexp="$4" tmp
+    [ -f "$f" ] || return 0
+    tmp="$(mktemp)" || return 1
+    awk -v m="$marker" -v u="$name" -v e="$newexp" '
+        {
+            if ($1 == m && $2 == u && NF >= 3) { $3 = e }
+            print
+        }
+    ' "$f" > "$tmp" && cat "$tmp" > "$f"
+    rm -f "$tmp"
+}
+
+# // Restart Xray + semakan keselamatan config
+xray_restart() {
+    local f bad found=0
+
+    for f in /usr/local/etc/xray/config.json /usr/local/etc/xray/none.json; do
+        [ -f "$f" ] || continue
+        bad="$(xray_bad_ids "$f")"
+        [ -z "$bad" ] && continue
+
+        found=1
+        echo ""
+        echo "=========================================="
+        echo " RESTART DIBATALKAN — ID CLIENT ROSAK"
+        echo "=========================================="
+        echo " Fail : $f"
+        printf '%s\n' "$bad" | while IFS= read -r v; do
+            echo " ID   : $v"
+        done
+        echo ""
+        echo " Id client tak boleh ada aksara [ ] { } \" , atau ruang."
+        echo " Baiki dulu sebelum restart:"
+        echo "   /root/xray-id-check.sh --fix"
+        echo "=========================================="
+        echo ""
+    done
+
+    [ "$found" = "1" ] && return 1
+
+    systemctl stop xray
+    systemctl stop xray@config
+
+    systemctl start xray
+    systemctl start xray@config
+
+    systemctl restart xray@none
+
+    return 0
+}
+
 function menu1 () {
 clear
 tls="$(cat ~/log-install.txt | grep -w "Vmess Ws Tls" | cut -d: -f2|sed 's/ //g')"
@@ -687,6 +807,16 @@ echo -e   "  \e[$line═══════════════════�
 # ============================================================
 until [[ $user =~ ^[a-zA-Z0-9_]+$ && ${CLIENT_EXISTS} == '0' ]]; do
     read -rp "   Username: " -e user
+
+    # ========================================================
+    # AUTO SUFFIX NAME (menu a — VMess WS)
+    #
+    # Kalau suffix dah diset, nama akaun terus jadi
+    # <username>_<suffix>. Nama yang dah berakhir dengan suffix
+    # yang sama tak ditambah lagi (elak nama_sg4_sg4).
+    # ========================================================
+    user="$(suffix_apply_name vmess "$user")"
+
     CLIENT_EXISTS=$(grep -w "$user" /usr/local/etc/xray/config.json | wc -l)
 
     if [[ ${CLIENT_EXISTS} == '1' ]]; then
@@ -729,7 +859,19 @@ else
     sts=$bug_addr
 fi
 
-# terima apa-apa custom ID, kalau kosong generate random UUID
+# terima custom ID, kalau kosong generate random UUID
+uuid_input="$(uuid_clean "$uuid_input")"
+
+while [[ -n "$uuid_input" ]] && ! uuid_valid "$uuid_input"; do
+    echo ""
+    echo " UUID / ID tidak sah. Contoh format yang betul:"
+    echo " 12345678-1234-1234-1234-123456789abc"
+    echo " Tekan Enter untuk guna UUID random."
+    echo ""
+    read -p "   Input custom UUID or ID (press Enter for random UUID): " uuid_input
+    uuid_input="$(uuid_clean "$uuid_input")"
+done
+
 if [[ -z "$uuid_input" ]]; then
     uuid="$(cat /proc/sys/kernel/random/uuid)"
 else
@@ -2019,6 +2161,9 @@ upgradenone="$(cat ~/log-install.txt | grep -w "Xray HttpUpgrade None Tls" | cut
 xhttptls="$(cat ~/log-install.txt | grep -w "Xray Vless Xhttp Tls" | cut -d: -f2 | sed 's/ //g')"
 xhttpnone="$(cat ~/log-install.txt | grep -w "Xray Vless Xhttp None Tls" | cut -d: -f2 | sed 's/ //g')"
 
+# suffix name aktif (dipakai secara senyap pada nama akaun)
+suffix_name="$(suffix_get vless)"
+
 echo -e "  \e[$line═══════════════════════════════════════════════════════\e[m"
 echo -e "  \e[$back_text           \e[30m[\e[$box CREATE USER XRAY VLESS WS TLS\e[30m ]\e[1m           \e[m"
 echo -e "  \e[$line═══════════════════════════════════════════════════════\e[m"
@@ -2038,6 +2183,22 @@ while true; do
         echo "Gunakan hanya huruf, nombor dan underscore."
         echo ""
         continue
+    fi
+
+    # ========================================================
+    # AUTO SUFFIX NAME
+    #
+    # Kalau suffix dah diset di menu ( n ), nama akaun
+    # terus jadi <username>_<suffix>.
+    # Kalau user taip nama yang dah berakhir dengan suffix
+    # yang sama, tak ditambah lagi (elak nama_sg4_sg4).
+    # ========================================================
+
+    if [[ -n "$suffix_name" ]]; then
+
+        if [[ "$user" != *"_${suffix_name}" ]]; then
+            user="${user}_${suffix_name}"
+        fi
     fi
 
     # ========================================================
@@ -2105,6 +2266,19 @@ read -p "   Bug SNI/Host (Example : m.facebook.com) : " sni
 # ============================================================
 
 read -p "   Input custom UUID or ID (press Enter for random UUID): " uuid_input
+
+# bersihkan + sahkan UUID (elak id rosak seperti ["uuid"])
+uuid_input="$(uuid_clean "$uuid_input")"
+
+while [[ -n "$uuid_input" ]] && ! uuid_valid "$uuid_input"; do
+    echo ""
+    echo " UUID / ID tidak sah. Contoh format yang betul:"
+    echo " 12345678-1234-1234-1234-123456789abc"
+    echo " Tekan Enter untuk guna UUID random."
+    echo ""
+    read -p "   Input custom UUID or ID (press Enter for random UUID): " uuid_input
+    uuid_input="$(uuid_clean "$uuid_input")"
+done
 
 if [[ -z "$uuid_input" ]]; then
     uuid="$(cat /proc/sys/kernel/random/uuid)"
@@ -2315,13 +2489,7 @@ export vlesslink6="vless://${uuid}@${sts}${domain}:$xhttpnone?path=$patchxhttp&e
 # RESTART XRAY
 # ============================================================
 
-systemctl stop xray
-systemctl stop xray@config
-
-systemctl start xray
-systemctl start xray@config
-
-systemctl restart xray@none
+xray_restart
 
 
 # ============================================================
@@ -2530,11 +2698,7 @@ export vlesslink4="vless://${uuid}@${sts}${domain}:$upgradenone?path=$patchupgra
 export vlesslink5="vless://${uuid}@${sts}${domain}:$xhttptls?path=$patchxhttp&security=tls&encryption=none&type=xhttp&sni=$sni#${user}_${exp}"
 export vlesslink6="vless://${uuid}@${sts}${domain}:$xhttpnone?path=$patchxhttp&encryption=none&host=$sni&type=xhttp#${user}_${exp}"
 
-systemctl stop xray
-systemctl stop xray@config
-systemctl start xray
-systemctl start xray@config
-systemctl restart xray@none
+xray_restart
 
 clear
 echo -e ""
@@ -2610,21 +2774,17 @@ export uuid=$(grep -E "^#vls " "/usr/local/etc/xray/config.json" | cut -d ' ' -f
 export user=$(grep -E "^#vls " "/usr/local/etc/xray/config.json" | cut -d ' ' -f 2 | sed -n "${CLIENT_NUMBER}"p)
 export exp=$(grep -E "^#vls " "/usr/local/etc/xray/config.json" | cut -d ' ' -f 3 | sed -n "${CLIENT_NUMBER}"p)
 
-sed -i "/^#vls $user $exp $harini $uuid/,/^},{/d" /usr/local/etc/xray/config.json
-sed -i "/^#vls $user $exp $harini $uuid/,/^},{/d" /usr/local/etc/xray/none.json
-sed -i "/^#vls-http $user $exp $harini $uuid/,/^},{/d" /usr/local/etc/xray/config.json
-sed -i "/^#vls-http $user $exp $harini $uuid/,/^},{/d" /usr/local/etc/xray/none.json
-sed -i "/^#vls-xhttp $user $exp $harini $uuid/,/^},{/d" /usr/local/etc/xray/config.json
-sed -i "/^#vls-xhttp $user $exp $harini $uuid/,/^},{/d" /usr/local/etc/xray/none.json
+xray_marker_delete /usr/local/etc/xray/config.json "#vls" "$user"
+xray_marker_delete /usr/local/etc/xray/none.json "#vls" "$user"
+xray_marker_delete /usr/local/etc/xray/config.json "#vls-http" "$user"
+xray_marker_delete /usr/local/etc/xray/none.json "#vls-http" "$user"
+xray_marker_delete /usr/local/etc/xray/config.json "#vls-xhttp" "$user"
+xray_marker_delete /usr/local/etc/xray/none.json "#vls-xhttp" "$user"
 
 # hapus rekod limit IP/quota
 limit_db_del "$user"
 
-systemctl stop xray
-systemctl stop xray@config
-systemctl start xray
-systemctl start xray@config
-systemctl restart xray@none
+xray_restart
 
 clear
 echo " Xray Vless Ws Account Deleted Successfully"
@@ -2812,39 +2972,24 @@ echo ""
 # RENEW #vls
 # ============================================================
 
-sed -i \
-"s|^#vls $user $old_exp $harini $uuid$|#vls $user $exp4 $harini $uuid|" \
-"$CONFIG"
-
-sed -i \
-"s|^#vls $user $old_exp $harini $uuid$|#vls $user $exp4 $harini $uuid|" \
-"$NONE"
+xray_marker_setexp "$CONFIG" "#vls" "$user" "$exp4"
+xray_marker_setexp "$NONE" "#vls" "$user" "$exp4"
 
 
 # ============================================================
 # RENEW #vls-http
 # ============================================================
 
-sed -i \
-"s|^#vls-http $user $old_exp $harini $uuid$|#vls-http $user $exp4 $harini $uuid|" \
-"$CONFIG"
-
-sed -i \
-"s|^#vls-http $user $old_exp $harini $uuid$|#vls-http $user $exp4 $harini $uuid|" \
-"$NONE"
+xray_marker_setexp "$CONFIG" "#vls-http" "$user" "$exp4"
+xray_marker_setexp "$NONE" "#vls-http" "$user" "$exp4"
 
 
 # ============================================================
 # RENEW #vls-xhttp
 # ============================================================
 
-sed -i \
-"s|^#vls-xhttp $user $old_exp $harini $uuid$|#vls-xhttp $user $exp4 $harini $uuid|" \
-"$CONFIG"
-
-sed -i \
-"s|^#vls-xhttp $user $old_exp $harini $uuid$|#vls-xhttp $user $exp4 $harini $uuid|" \
-"$NONE"
+xray_marker_setexp "$CONFIG" "#vls-xhttp" "$user" "$exp4"
+xray_marker_setexp "$NONE" "#vls-xhttp" "$user" "$exp4"
 
 
 # ============================================================
@@ -2854,12 +2999,7 @@ sed -i \
 # buka blok + reset penggunaan quota
 limit_unblock "$user"
 
-systemctl stop xray
-systemctl stop xray@config
-
-systemctl start xray
-systemctl start xray@config
-systemctl restart xray@none
+xray_restart
 
 service cron restart
 
@@ -3122,6 +3262,16 @@ echo -e   "  \e[$line═══════════════════�
 # ============================================================
 until [[ $user =~ ^[a-zA-Z0-9_]+$ && ${CLIENT_EXISTS} == '0' ]]; do
     read -rp "   Username: " -e user
+
+    # ========================================================
+    # AUTO SUFFIX NAME (menu c — VLESS XTLS)
+    #
+    # Kalau suffix dah diset, nama akaun terus jadi
+    # <username>_<suffix>. Nama yang dah berakhir dengan suffix
+    # yang sama tak ditambah lagi (elak nama_sg4_sg4).
+    # ========================================================
+    user="$(suffix_apply_name xtls "$user")"
+
     CLIENT_EXISTS=$(grep -w "$user" /usr/local/etc/xray/config.json | wc -l)
 
     if [[ ${CLIENT_EXISTS} == '1' ]]; then
@@ -3161,7 +3311,19 @@ else
     sts=$bug_addr
 fi
 
-# terima apa-apa custom ID, kalau kosong generate random UUID
+# terima custom ID, kalau kosong generate random UUID
+uuid_input="$(uuid_clean "$uuid_input")"
+
+while [[ -n "$uuid_input" ]] && ! uuid_valid "$uuid_input"; do
+    echo ""
+    echo " UUID / ID tidak sah. Contoh format yang betul:"
+    echo " 12345678-1234-1234-1234-123456789abc"
+    echo " Tekan Enter untuk guna UUID random."
+    echo ""
+    read -p "   Input custom UUID or ID (press Enter for random UUID): " uuid_input
+    uuid_input="$(uuid_clean "$uuid_input")"
+done
+
 if [[ -z "$uuid_input" ]]; then
     uuid="$(cat /proc/sys/kernel/random/uuid)"
 else
@@ -3757,9 +3919,811 @@ done
 exec xraay
 }
 
+# ============================================================
+# SUFFIX NAME — VMESS WS / VLESS WS / VLESS XTLS
+#
+# Setiap protokol ada tetapan suffix sendiri:
+#
+#   /etc/xray/vmess-suffix   -> akaun VMess WS   (menu 1)
+#   /etc/xray/vless-suffix   -> akaun VLESS WS   (menu 6)
+#   /etc/xray/xtls-suffix    -> akaun VLESS XTLS (menu 11)
+#
+#   - Akaun baru (menu berkenaan) : nama jadi <username>_<suffix>
+#   - Akaun lama                  : ikut ditukar bila suffix diset
+#                                   atau ditukar (contoh sg3 -> sg2,
+#                                   bukan jadi nama_sg3_sg2)
+#   - Remove Suffix               : hanya kosongkan tetapan, akaun
+#                                   sedia ada kekal macam biasa
+# ============================================================
+
+SUFFIX_FILE_VMESS="${SUFFIX_FILE_VMESS:-/etc/xray/vmess-suffix}"
+SUFFIX_FILE_VLESS="${SUFFIX_FILE_VLESS:-/etc/xray/vless-suffix}"
+SUFFIX_FILE_XTLS="${SUFFIX_FILE_XTLS:-/etc/xray/xtls-suffix}"
+XRAY_CONFIG="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
+XRAY_NONE="${XRAY_NONE:-/usr/local/etc/xray/none.json}"
+XRAY_USER_DIR="${XRAY_USER_DIR:-/usr/local/etc/xray}"
+XRAY_HTML_DIR="${XRAY_HTML_DIR:-/home/vps/public_html}"
+VLESS_HTML_DIR="$XRAY_HTML_DIR"
+LIMIT_STATE_DIR="${LIMIT_STATE_DIR:-/var/lib/xray-limit}"
+SUFFIX_BACKUP_DIR="${SUFFIX_BACKUP_DIR:-/root/xray-suffix-backup}"
+
+# // Nama mod sah: vmess / vless / xtls
+suffix_mode() {
+    case "${1,,}" in
+        vmess|vms)  printf 'vmess' ;;
+        xtls)       printf 'xtls' ;;
+        *)          printf 'vless' ;;
+    esac
+}
+
+# // Fail tetapan suffix ikut mod
+suffix_file() {
+    case "$(suffix_mode "$1")" in
+        vmess) printf '%s' "$SUFFIX_FILE_VMESS" ;;
+        xtls)  printf '%s' "$SUFFIX_FILE_XTLS" ;;
+        *)     printf '%s' "$SUFFIX_FILE_VLESS" ;;
+    esac
+}
+
+# // Label pendek protokol
+suffix_label() {
+    case "$(suffix_mode "$1")" in
+        vmess) printf 'VMESS WS' ;;
+        xtls)  printf 'VLESS XTLS' ;;
+        *)     printf 'VLESS WS' ;;
+    esac
+}
+
+# // Tajuk menu suffix
+suffix_title() {
+    case "$(suffix_mode "$1")" in
+        vmess) printf 'ADD SUFFIX NAME XRAY VMESS WS' ;;
+        xtls)  printf 'ADD SUFFIX NAME XRAY VLESS XTLS' ;;
+        *)     printf 'ADD SUFFIX NAME XRAY VLESS WS' ;;
+    esac
+}
+
+# // Nombor menu create akaun untuk mod tersebut
+suffix_menuno() {
+    case "$(suffix_mode "$1")" in
+        vmess) printf '1' ;;
+        xtls)  printf '11' ;;
+        *)     printf '6' ;;
+    esac
+}
+
+# // Marker akaun dalam config ikut mod
+suffix_marker() {
+    case "$(suffix_mode "$1")" in
+        vmess) printf '#vms' ;;
+        xtls)  printf '#vxtls' ;;
+        *)     printf '#vls(-http|-xhttp)?' ;;
+    esac
+}
+
+# // Baca suffix semasa (kosong kalau tiada)
+suffix_get() {
+    local f
+    f="$(suffix_file "$1")"
+    [ -f "$f" ] || return 0
+    head -n 1 "$f" 2>/dev/null | tr -d ' \t\r\n' | sed 's/^_*//; s/_*$//'
+}
+
+# // Simpan suffix
+suffix_set() {
+    local f
+    f="$(suffix_file "$1")"
+    mkdir -p "$(dirname "$f")" 2>/dev/null
+    printf '%s\n' "$2" > "$f"
+    chmod 600 "$f" 2>/dev/null
+}
+
+# // Buang suffix
+suffix_clear() {
+    rm -f "$(suffix_file "$1")" 2>/dev/null
+}
+
+# // Alias lama — kekalkan supaya bahagian lain skrip tetap jalan
+vless_suffix_get()   { suffix_get vless; }
+vless_suffix_set()   { suffix_set vless "$1"; }
+vless_suffix_clear() { suffix_clear vless; }
+
+# // Escape nama untuk regex sed/grep
+suffix_sed_escape() {
+    printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|\/]/\\&/g'
+}
+
+# // Kira marker akaun satu mod dalam satu fail config
+suffix_count_marker() {
+    local mode="$1" f="$2" name="$3" re en
+    [ -f "$f" ] || { echo 0; return 0; }
+    re="$(suffix_marker "$mode")"
+    en="$(suffix_sed_escape "$name")"
+    grep -c -E "^${re} ${en} " "$f" 2>/dev/null
+}
+
+# // Senarai nama akaun satu mod (unik, ikut marker)
+suffix_list_users() {
+    local mode re f
+    local -a files=()
+
+    mode="$(suffix_mode "$1")"
+    re="$(suffix_marker "$mode")"
+
+    [ -f "$XRAY_CONFIG" ] && files+=("$XRAY_CONFIG")
+    [ -f "$XRAY_NONE" ]   && files+=("$XRAY_NONE")
+    [ ${#files[@]} -eq 0 ] && return 0
+
+    awk -v re="^${re}[[:space:]]" '
+    $0 ~ re {
+        u = $2
+        if (u != "" && !(u in seen)) {
+            seen[u] = 1
+            print u
+        }
+    }
+    ' "${files[@]}" 2>/dev/null
+}
+
+# // Nama ini sudah dipakai protokol lain? (pulangkan label kalau ya)
+suffix_used_by_other_modes() {
+    local mode="$1" name="$2" m f en
+    mode="$(suffix_mode "$mode")"
+    en="$(suffix_sed_escape "$name")"
+
+    for m in vmess vless xtls; do
+        [ "$m" = "$mode" ] && continue
+        for f in "$XRAY_CONFIG" "$XRAY_NONE"; do
+            [ -f "$f" ] || continue
+            if grep -q -E "^$(suffix_marker "$m") ${en} " "$f" 2>/dev/null; then
+                suffix_label "$m"
+                return 0
+            fi
+        done
+    done
+
+    return 1
+}
+
+# // Tukar nama fail txt config client dalam public_html
+suffix_rename_html_txt() {
+    local old="$1" new="$2" prefix="$3"
+    local f eo
+
+    f="${XRAY_HTML_DIR}/${prefix}-${old}.txt"
+    [ -f "$f" ] || return 0
+
+    mv -f "$f" "${XRAY_HTML_DIR}/${prefix}-${new}.txt" 2>/dev/null || return 0
+    f="${XRAY_HTML_DIR}/${prefix}-${new}.txt"
+    eo="$(suffix_sed_escape "$old")"
+
+    sed -i "s/^Remarks.*/Remarks               : ${new}/" "$f" 2>/dev/null
+    sed -i "s/#${eo}_/#${new}_/g; s/${prefix}-${eo}\.txt/${prefix}-${new}.txt/g" "$f" 2>/dev/null
+
+    return 0
+}
+
+# // Tukar nama fail config client ikut mod
+suffix_rename_files() {
+    local mode="$1" old="$2" new="$3" dir f nf eo
+
+    mode="$(suffix_mode "$mode")"
+    eo="$(suffix_sed_escape "$old")"
+
+    case "$mode" in
+
+    vless)
+        suffix_rename_html_txt "$old" "$new" "vless"
+        ;;
+
+    xtls)
+        suffix_rename_html_txt "$old" "$new" "vlessxtls"
+        ;;
+
+    vmess)
+        for dir in "$XRAY_USER_DIR" "$XRAY_HTML_DIR"; do
+            for f in "${dir}/${old}-tls.json" \
+                     "${dir}/${old}-none.json" \
+                     "${dir}/${old}-clash-for-android.yaml" \
+                     "${dir}/${old}-"*"clash-for-android.yaml"; do
+
+                [ -f "$f" ] || continue
+
+                nf="${dir}/${new}-${f#${dir}/${old}-}"
+                mv -f "$f" "$nf" 2>/dev/null || continue
+
+                # ps di dalam json client: user_exp
+                sed -i -E "s/\"ps\":[[:space:]]*\"${eo}_/\"ps\": \"${new}_/g" "$nf" 2>/dev/null
+
+                # nama proxy di dalam yaml clash (inline / block / senarai)
+                sed -i -E "s/(name: )${eo}([,}[:space:]]|\$)/\1${new}\2/g" "$nf" 2>/dev/null
+                sed -i -E "s/^([[:space:]]*- )${eo}[[:space:]]*\$/\1${new}/" "$nf" 2>/dev/null
+            done
+        done
+        ;;
+    esac
+
+    return 0
+}
+
+# // Tukar marker + email client satu akaun dalam satu fail config
+#
+#    Email hanya ditukar dalam blok akaun itu sendiri (blok selepas
+#    marker akaun), jadi akaun protokol lain yang kebetulan guna nama
+#    sama tidak terkesan.
+#
+#    0 = selesai, 1 = gagal
+suffix_rename_in_config() {
+    local f="$1" re="$2" old="$3" new="$4" tmp
+    [ -f "$f" ] || return 1
+    tmp="$(mktemp)" || return 1
+
+    awk -v m="^${re}[[:space:]]" -v u="$old" -v n="$new" '
+    function swap(line, from, to,    i) {
+        i = index(line, from)
+        if (i == 0) return line
+        return substr(line, 1, i - 1) to substr(line, i + length(from))
+    }
+    BEGIN { pending = 0 }
+    {
+        if ($0 ~ m) {
+            line = $0
+            if ($2 == u) {
+                line = swap(line, " " u " ", " " n " ")
+                pending = 1
+            } else {
+                pending = 0
+            }
+            print line
+            next
+        }
+
+        if (pending && $0 ~ /"email"[[:space:]]*:/) {
+            line = $0
+            line = swap(line, "\"email\": \"blocked-" u "\"", "\"email\": \"blocked-" n "\"")
+            line = swap(line, "\"email\": \"" u "\"", "\"email\": \"" n "\"")
+            print line
+            pending = 0
+            next
+        }
+
+        print
+    }
+    ' "$f" > "$tmp" && cat "$tmp" > "$f"
+    rm -f "$tmp"
+
+    return 0
+}
+
+# // Rename satu akaun (tanpa restart)
+#    0 = berjaya, 1 = gagal (pemanggil kena rollback)
+suffix_rename_user() {
+    local mode="$1" old="$2" new="$3"
+    local EO EN re f b_cfg b_none a_cfg a_none
+
+    mode="$(suffix_mode "$mode")"
+    EO="$(suffix_sed_escape "$old")"
+    EN="$(suffix_sed_escape "$new")"
+    re="$(suffix_marker "$mode")"
+
+    b_cfg="$(suffix_count_marker "$mode" "$XRAY_CONFIG" "$old")"
+    b_none="$(suffix_count_marker "$mode" "$XRAY_NONE" "$old")"
+
+    [ "$b_cfg" = "0" ] && [ "$b_none" = "0" ] && return 1
+
+    for f in "$XRAY_CONFIG" "$XRAY_NONE"; do
+        [ -f "$f" ] || continue
+
+        # marker akaun (#vms / #vls / #vls-http / #vls-xhttp / #vxtls)
+        # + email client dalam blok akaun itu sahaja
+        suffix_rename_in_config "$f" "$re" "$old" "$new"
+    done
+
+    a_cfg="$(suffix_count_marker "$mode" "$XRAY_CONFIG" "$new")"
+    a_none="$(suffix_count_marker "$mode" "$XRAY_NONE" "$new")"
+
+    [ "$a_cfg" = "$b_cfg" ] || return 1
+    [ "$a_none" = "$b_none" ] || return 1
+    [ "$(suffix_count_marker "$mode" "$XRAY_CONFIG" "$old")" = "0" ] || return 1
+    [ "$(suffix_count_marker "$mode" "$XRAY_NONE" "$old")" = "0" ] || return 1
+
+    # rekod limit IP / quota
+    if [ -f "$LIMIT_DB" ]; then
+        awk -F'|' -v OFS='|' -v u="$old" -v n="$new" '$1==u{$1=n} {print}' \
+            "$LIMIT_DB" > "${LIMIT_DB}.tmp" && mv "${LIMIT_DB}.tmp" "$LIMIT_DB"
+        chmod 600 "$LIMIT_DB" 2>/dev/null
+    fi
+
+    # state enjin limit (breach / snapshot)
+    if [ -f "${LIMIT_STATE_DIR}/breach" ]; then
+        sed -i "s/^${EO}|/${new}|/" "${LIMIT_STATE_DIR}/breach" 2>/dev/null
+    fi
+    for f in "${LIMIT_STATE_DIR}"/*.snap; do
+        [ -f "$f" ] || continue
+        sed -i "s/^${EO}|/${new}|/; s/^blocked-${EO}|/blocked-${new}|/" "$f" 2>/dev/null
+    done
+
+    # fail config client (txt / json / yaml)
+    suffix_rename_files "$mode" "$old" "$new"
+
+    return 0
+}
+
+# // Tambah suffix pada nama akaun baru (ikut mod)
+suffix_apply_name() {
+    local mode base s
+
+    mode="$(suffix_mode "$1")"
+    base="$2"
+    s="$(suffix_get "$mode")"
+
+    if [[ -z "$base" || -z "$s" ]]; then
+        printf '%s' "$base"
+        return 0
+    fi
+
+    if [[ "$base" != *"_${s}" ]]; then
+        base="${base}_${s}"
+    fi
+
+    printf '%s' "$base"
+}
+
+# ============================================================
+# ADD SUFFIX NAME — SETTING (VMESS WS / VLESS WS / VLESS XTLS)
+# ============================================================
+menu_suffix () {
+clear
+
+MODE="$(suffix_mode "$1")"
+LABEL="$(suffix_label "$MODE")"
+TITLE="$(suffix_title "$MODE")"
+MENU_NO="$(suffix_menuno "$MODE")"
+CUR="$(suffix_get "$MODE")"
+
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+echo -e "  \e[$back_text   \e[30m[\e[$box ${TITLE}\e[30m ]\e[1m   \e[m"
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+
+if [[ -n "$CUR" ]]; then
+    echo -e "  \e[$number  Suffix semasa : _${CUR}\e[m"
+    echo "  Akaun baru menu ${MENU_NO} : user  =>  user_${CUR}"
+else
+    echo -e "  \e[$number  Suffix semasa : (tiada)\e[m"
+    echo "  Akaun baru menu ${MENU_NO} : guna nama asal"
+fi
+
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+echo -e "  \e[$number (1)\e[m \e[$below Set / Change Suffix Name\e[m"
+echo -e "  \e[$number (2)\e[m \e[$below Remove Suffix Name\e[m"
+echo -e "  \e[$number (x)\e[m \e[$below Back to Xray Menu\e[m"
+echo -e "  \e[$line══════════════════════════════════════════\e[m"
+echo ""
+
+read -rp "  Pilih [1/2/x] : " opt
+
+case "$opt" in
+1)
+    echo ""
+
+    # jangan mula rename kalau config dah ada id client rosak
+    BAD_CFG=""
+    for f in "$XRAY_CONFIG" "$XRAY_NONE"; do
+        [ -f "$f" ] || continue
+        b="$(xray_bad_ids "$f")"
+        [ -n "$b" ] && BAD_CFG="${BAD_CFG}${f}: ${b}"$'\n'
+    done
+
+    if [ -n "$BAD_CFG" ]; then
+        clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text RENAME DIBATALKAN — ID CLIENT ROSAK\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        printf '%s' "$BAD_CFG"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo " Config ada id client yang tak sah (ada aksara [ ] { } \" , atau ruang)."
+        echo " Xray akan gagal start kalau direstart."
+        echo ""
+        echo " Baiki dulu:"
+        echo "   /root/xray-id-check.sh --fix"
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu xray"
+        exec xraay
+    fi
+
+    mapfile -t ALL_USERS < <(suffix_list_users "$MODE")
+
+    NEW=""
+    while true; do
+        read -rp "  Suffix name (Example : sg4) : " NEW
+
+        # buang underscore di depan supaya tidak jadi nama__suffix
+        NEW="${NEW#_}"
+
+        if [[ -z "$NEW" ]]; then
+            echo "  Suffix tidak boleh kosong."
+            continue
+        fi
+
+        if ! [[ "$NEW" =~ ^[a-zA-Z0-9_]+$ ]]; then
+            echo "  Suffix tidak sah. Guna huruf, nombor dan underscore sahaja."
+            continue
+        fi
+
+        break
+    done
+
+    # tiada akaun sedia ada — cuma simpan tetapan
+    if [[ ${#ALL_USERS[@]} -eq 0 ]]; then
+        suffix_set "$MODE" "$NEW"
+        clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text SUFFIX NAME DISIMPAN\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Protokol    : ${LABEL}"
+        echo "  Suffix      : _${NEW}"
+        echo "  Contoh nama : user  =>  user_${NEW}"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo "  Tiada akaun sedia ada untuk ditukar."
+        echo "  Akaun baru di menu ${MENU_NO} akan guna nama <username>_${NEW}."
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu xray"
+        exec xraay
+    fi
+
+    # ========================================================
+    # SUSUN RANCANGAN RENAME
+    #
+    # Suffix lama dibuang dulu (kalau ada), lepas tu suffix
+    # baru ditambah. Jadi sg3 -> sg2 jadi nama_sg2, bukan
+    # nama_sg3_sg2.
+    # ========================================================
+
+    declare -A FINAL_OF=()
+    declare -A USED_FINAL=()
+    declare -A MODE_ALL=()
+
+    CHANGE_FROM=()
+    CHANGE_TO=()
+    SAME_COUNT=0
+    CONFLICT=()
+    CROSS_NOTE=()
+
+    for n in "${ALL_USERS[@]}"; do
+        MODE_ALL["$n"]=1
+    done
+
+    for n in "${ALL_USERS[@]}"; do
+        base="$n"
+
+        if [[ -n "$CUR" && "$n" == *"_${CUR}" ]]; then
+            base="${n%_${CUR}}"
+        fi
+
+        if [[ "$base" == *"_${NEW}" ]]; then
+            target="$base"
+        else
+            target="${base}_${NEW}"
+        fi
+
+        FINAL_OF["$n"]="$target"
+    done
+
+    # nama akhir mesti unik antara akaun mod ini
+    for n in "${ALL_USERS[@]}"; do
+        target="${FINAL_OF[$n]}"
+
+        if [[ -n "${USED_FINAL[$target]:-}" ]]; then
+            CONFLICT+=("${n}  ->  ${target}   (nama akhir sama dengan akaun ${USED_FINAL[$target]})")
+        else
+            USED_FINAL["$target"]="$n"
+        fi
+    done
+
+    # nama akhir tak boleh langgar akaun lain pada mod yang sama
+    for n in "${ALL_USERS[@]}"; do
+        target="${FINAL_OF[$n]}"
+        [[ "$target" == "$n" ]] && continue
+
+        EN="$(suffix_sed_escape "$target")"
+
+        if [[ -z "${MODE_ALL[$target]:-}" ]]; then
+            if OTHER_LABEL="$(suffix_used_by_other_modes "$MODE" "$target")"; then
+                # nama sama wujud di protokol lain — itu biasa, cuma maklum
+                CROSS_NOTE+=("${n}  ->  ${target}   (nama sama dipakai ${OTHER_LABEL})")
+                continue
+            fi
+
+            if grep -q "\"email\": \"${EN}\"" "$XRAY_CONFIG" 2>/dev/null \
+               || grep -q "\"email\": \"blocked-${EN}\"" "$XRAY_CONFIG" 2>/dev/null \
+               || grep -q "\"email\": \"${EN}\"" "$XRAY_NONE" 2>/dev/null \
+               || grep -q "\"email\": \"blocked-${EN}\"" "$XRAY_NONE" 2>/dev/null
+            then
+                CONFLICT+=("${n}  ->  ${target}   (email dipakai akaun lain)")
+            fi
+        fi
+    done
+
+    for n in "${ALL_USERS[@]}"; do
+        target="${FINAL_OF[$n]}"
+        if [[ "$target" == "$n" ]]; then
+            SAME_COUNT=$((SAME_COUNT + 1))
+        else
+            CHANGE_FROM+=("$n")
+            CHANGE_TO+=("$target")
+        fi
+    done
+
+    # ========================================================
+    # PAPAR RINGKASAN SEBELUM RENAME
+    # ========================================================
+
+    clear
+
+    if [[ ${#CONFLICT[@]} -gt 0 ]]; then
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text RENAME DIBATALKAN — ADA PERTINDIHAN NAMA\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        for c in "${CONFLICT[@]}"; do
+            echo "  $c"
+        done
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo " Tiada perubahan dibuat dan suffix tidak disimpan."
+        echo " Sila pilih suffix lain atau selesaikan pertindihan dahulu."
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu xray"
+        exec xraay
+    fi
+
+    echo ""
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo -e "  \e[$back_text RINGKASAN PERUBAHAN SUFFIX NAME\e[m"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo "  Protokol    : ${LABEL}"
+    echo "  Suffix lama : ${CUR:-(tiada)}"
+    echo "  Suffix baru : ${NEW}"
+    echo "  Akaun ${LABEL} : ${#ALL_USERS[@]}"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+        echo ""
+        echo "  Akaun yang akan ditukar (${#CHANGE_FROM[@]}):"
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            echo "   $((i+1))) ${CHANGE_FROM[$i]}  ->  ${CHANGE_TO[$i]}"
+        done
+    else
+        echo ""
+        echo "  Tiada akaun sedia ada yang perlu ditukar."
+    fi
+
+    if [[ $SAME_COUNT -gt 0 ]]; then
+        echo ""
+        echo "  Tanpa perubahan : ${SAME_COUNT} akaun"
+    fi
+
+    if [[ ${#CROSS_NOTE[@]} -gt 0 ]]; then
+        echo ""
+        echo "  Nota — nama sama juga dipakai protokol lain:"
+        for c in "${CROSS_NOTE[@]}"; do
+            echo "   - $c"
+        done
+    fi
+
+    echo ""
+    read -rp "  Teruskan? [y/N] : " CONFIRM
+
+    case "$CONFIRM" in
+        y|Y) ;;
+        *)
+            echo ""
+            echo "  Dibatalkan. Tiada perubahan dibuat."
+            echo ""
+            read -n 1 -s -r -p "Press any key to back on menu xray"
+            exec xraay
+            ;;
+    esac
+
+    # ========================================================
+    # BACKUP + RENAME
+    # ========================================================
+
+    BK_DIR=""
+    FAILED=0
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+
+        BK_DIR="${SUFFIX_BACKUP_DIR}/${MODE}/$(date +%Y%m%d%H%M%S)"
+        mkdir -p "$BK_DIR/public_html" 2>/dev/null
+        mkdir -p "$BK_DIR/xray-limit" 2>/dev/null
+
+        [ -f "$XRAY_CONFIG" ] && cp -a "$XRAY_CONFIG" "$BK_DIR/config.json" 2>/dev/null
+        [ -f "$XRAY_NONE" ]   && cp -a "$XRAY_NONE" "$BK_DIR/none.json" 2>/dev/null
+        [ -f "$LIMIT_DB" ]    && cp -a "$LIMIT_DB" "$BK_DIR/limit.db" 2>/dev/null
+        [ -d "$LIMIT_STATE_DIR" ] && cp -a "${LIMIT_STATE_DIR}/." "$BK_DIR/xray-limit/" 2>/dev/null
+
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            old="${CHANGE_FROM[$i]}"
+            case "$MODE" in
+                vless)  pfx="vless" ;;
+                xtls)   pfx="vlessxtls" ;;
+                vmess)  pfx="" ;;
+            esac
+
+            if [[ -n "$pfx" && -f "${XRAY_HTML_DIR}/${pfx}-${old}.txt" ]]; then
+                cp -a "${XRAY_HTML_DIR}/${pfx}-${old}.txt" \
+                      "$BK_DIR/public_html/${pfx}-${old}.txt" 2>/dev/null
+            fi
+
+            if [[ "$MODE" == "vmess" ]]; then
+                for f in "${XRAY_USER_DIR}/${old}-tls.json" \
+                         "${XRAY_USER_DIR}/${old}-none.json" \
+                         "${XRAY_USER_DIR}/${old}-clash-for-android.yaml" \
+                         "${XRAY_USER_DIR}/${old}-"*"clash-for-android.yaml" \
+                         "${XRAY_HTML_DIR}/${old}-"*"clash-for-android.yaml"; do
+                    [ -f "$f" ] || continue
+                    cp -a "$f" "$BK_DIR/public_html/$(basename "$f")" 2>/dev/null
+                done
+            fi
+        done
+
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            if ! suffix_rename_user "$MODE" "${CHANGE_FROM[$i]}" "${CHANGE_TO[$i]}"; then
+                FAILED=1
+                break
+            fi
+        done
+
+    fi
+
+    # ========================================================
+    # ROLLBACK KALAU GAGAL
+    # ========================================================
+
+    if [[ "$FAILED" == "1" ]]; then
+
+        [ -f "$BK_DIR/config.json" ] && cp -a "$BK_DIR/config.json" "$XRAY_CONFIG" 2>/dev/null
+        [ -f "$BK_DIR/none.json" ]   && cp -a "$BK_DIR/none.json" "$XRAY_NONE" 2>/dev/null
+        [ -f "$BK_DIR/limit.db" ]    && cp -a "$BK_DIR/limit.db" "$LIMIT_DB" 2>/dev/null
+        [ -d "$BK_DIR/xray-limit" ]  && cp -a "$BK_DIR/xray-limit/." "$LIMIT_STATE_DIR/" 2>/dev/null
+
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            old="${CHANGE_FROM[$i]}"
+            new="${CHANGE_TO[$i]}"
+
+            case "$MODE" in
+                vless)  pfx="vless" ;;
+                xtls)   pfx="vlessxtls" ;;
+                vmess)  pfx="" ;;
+            esac
+
+            if [[ -n "$pfx" && -f "$BK_DIR/public_html/${pfx}-${old}.txt" ]]; then
+                rm -f "${XRAY_HTML_DIR}/${pfx}-${new}.txt"
+                cp -a "$BK_DIR/public_html/${pfx}-${old}.txt" \
+                      "${XRAY_HTML_DIR}/${pfx}-${old}.txt" 2>/dev/null
+            fi
+
+            if [[ "$MODE" == "vmess" ]]; then
+                for f in "${BK_DIR}/public_html/${old}-"*; do
+                    [ -f "$f" ] || continue
+                    bname="$(basename "$f")"
+                    rm -f "${XRAY_USER_DIR}/${new}-${bname#${old}-}" \
+                          "${XRAY_HTML_DIR}/${new}-${bname#${old}-}" 2>/dev/null
+                    cp -a "$f" "${XRAY_USER_DIR}/${bname}" 2>/dev/null
+                    if [[ "$bname" == *clash-for-android.yaml ]]; then
+                        cp -a "$f" "${XRAY_HTML_DIR}/${bname}" 2>/dev/null
+                    fi
+                done
+            fi
+        done
+
+        clear
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text ERROR: RENAME GAGAL — CONFIG DIPULIHKAN\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Struktur akaun tidak lengkap."
+        echo "  Semua config dikembalikan ke keadaan asal."
+        echo "  Xray TIDAK direstart dan suffix TIDAK disimpan."
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        read -n 1 -s -r -p "Press any key to back on menu xray"
+        exec xraay
+    fi
+
+    # ========================================================
+    # SIMPAN SUFFIX + RESTART
+    # ========================================================
+
+    suffix_set "$MODE" "$NEW"
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+        xray_restart
+    fi
+
+    clear
+    echo ""
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo -e "  \e[$back_text SUFFIX NAME DISIMPAN\e[m"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo "  Protokol    : ${LABEL}"
+    echo "  Suffix      : _${NEW}"
+    echo "  Contoh nama : user  =>  user_${NEW}"
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+
+    if [[ ${#CHANGE_FROM[@]} -gt 0 ]]; then
+        echo "  Akaun ditukar : ${#CHANGE_FROM[@]}"
+        for ((i=0; i<${#CHANGE_FROM[@]}; i++)); do
+            echo "   - ${CHANGE_FROM[$i]}  ->  ${CHANGE_TO[$i]}"
+        done
+    else
+        echo "  Akaun ditukar : 0"
+    fi
+
+    if [[ $SAME_COUNT -gt 0 ]]; then
+        echo "  Tanpa perubahan : ${SAME_COUNT} akaun"
+    fi
+
+    echo -e "\e[$line══════════════════════════════════════════\e[m"
+    echo ""
+    echo " Akaun baru di menu ${MENU_NO} akan guna nama <username>_${NEW}."
+    [[ -n "$BK_DIR" ]] && echo " Backup config : $BK_DIR"
+    echo ""
+    ;;
+
+2)
+    clear
+
+    if [[ -z "$CUR" ]]; then
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Tiada suffix untuk dibuang."
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+    else
+        suffix_clear "$MODE"
+        echo ""
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo -e "  \e[$back_text SUFFIX NAME DIBUANG\e[m"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo "  Protokol    : ${LABEL}"
+        echo "  Suffix lama : _${CUR}"
+        echo -e "\e[$line══════════════════════════════════════════\e[m"
+        echo ""
+        echo "  Akaun baru di menu ${MENU_NO} akan guna nama asal (tanpa suffix)."
+        echo "  Akaun yang dah dicipta tidak dinamakan semula."
+        echo ""
+    fi
+    ;;
+
+x|X)
+    exec xraay
+    ;;
+
+*)
+    echo ""
+    echo "  Pilihan tidak sah."
+    sleep 1
+    exec xraay
+    ;;
+esac
+
+read -n 1 -s -r -p "Press any key to back on menu xray"
+
+exec xraay
+}
+
 # MENU XRAY VMESS & VLESS
 clear
 echo -e ""
+menu_suffix_active="$(suffix_get vless)"
+menu_suffix_vmess="$(suffix_get vmess)"
+menu_suffix_xtls="$(suffix_get xtls)"
 echo -e "   \e[$line══════════════════════════════════════════\e[m"
 echo -e "   \e[$back_text    \e[30m[\e[$box PANEL XRAY VMESS WEBSOCKET TLS\e[30m ]\e[1m    \e[m"
 echo -e "   \e[$line══════════════════════════════════════════\e[m"
@@ -3768,6 +4732,7 @@ echo -e "    \e[$number (•2)\e[m \e[$below Trial User Vmess Websocket\e[m"
 echo -e "    \e[$number (•3)\e[m \e[$below Delete Vmess Websocket Account\e[m"
 echo -e "    \e[$number (•4)\e[m \e[$below Renew Vmess Websocket Account\e[m"
 echo -e "    \e[$number (•5)\e[m \e[$below Show Config Vmess Account\e[m"
+echo -e "    \e[$number ( a)\e[m \e[$below Add Suffix Name Vmess Account\e[m \e[$below ${menu_suffix_vmess:+[$menu_suffix_vmess]}\e[m"
 echo -e ""
 echo -e "   \e[$number    >> Total :\e[m \e[$below ${total1} Client\e[m"
 echo -e "   \e[$line══════════════════════════════════════════\e[m"
@@ -3778,6 +4743,7 @@ echo -e "    \e[$number (•7)\e[m \e[$below Trial User Vless Websocket\e[m"
 echo -e "    \e[$number (•8)\e[m \e[$below Deleting Vless Websocket Account\e[m"
 echo -e "    \e[$number (•9)\e[m \e[$below Renew Vless Websocket Account\e[m"
 echo -e "    \e[$number (10)\e[m \e[$below Show Config Vless Account\e[m"
+echo -e "    \e[$number ( b)\e[m \e[$below Add Suffix Name Vless Account\e[m \e[$below ${menu_suffix_active:+[$menu_suffix_active]}\e[m"
 echo -e ""
 echo -e "   \e[$number    >> Total :\e[m \e[$below ${total2} Client\e[m"
 echo -e "   \e[$line══════════════════════════════════════════\e[m"
@@ -3788,13 +4754,14 @@ echo -e "    \e[$number (12)\e[m \e[$below Trial User Vless Xtls\e[m"
 echo -e "    \e[$number (13)\e[m \e[$below Deleting Xray Vless Xtls Account\e[m"
 echo -e "    \e[$number (14)\e[m \e[$below Renew Xray Vless Xtls Account\e[m"
 echo -e "    \e[$number (15)\e[m \e[$below Show Config Vless Xtls Account\e[m"
+echo -e "    \e[$number ( c)\e[m \e[$below Add Suffix Name Xtls Account\e[m \e[$below ${menu_suffix_xtls:+[$menu_suffix_xtls]}\e[m"
 echo -e ""
 echo -e "   \e[$number    >> Total :\e[m \e[$below ${total3} Client\e[m"
 echo -e "   \e[$line══════════════════════════════════════════\e[m"
 echo -e "   \e[$back_text  \e[$box x)   MENU                              \e[m"
 echo -e "   \e[$line══════════════════════════════════════════\e[m"
 echo -e "\e[$line"
-read -rp "        Please Input Number  [1-18 or x] :  "  num
+read -rp "        Please Input Number  [1-15, a/b/c or x] :  "  num
 echo -e ""
 if [[ "$num" = "1" ]]; then
 menu1
@@ -3826,6 +4793,12 @@ elif [[ "$num" = "14" ]]; then
 menu14
 elif [[ "$num" = "15" ]]; then
 menu15
+elif [[ "$num" = "a" || "$num" = "A" ]]; then
+menu_suffix vmess
+elif [[ "$num" = "b" || "$num" = "B" ]]; then
+menu_suffix vless
+elif [[ "$num" = "c" || "$num" = "C" ]]; then
+menu_suffix xtls
 elif [[ "$num" = "x" ]]; then
 menu
 else
