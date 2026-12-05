@@ -450,12 +450,12 @@ chmod +x menu-noobzvpn
 chmod +x change-dropbear
 chmod +x proxy-warp
 chmod +x cek-xray
+install-backup-timer
 sed -i 's/\r$//' /usr/bin/proxy-warp
 sed -i 's/\r$//' /usr/bin/menu-noobzvpn
 sed -i 's/\r$//' /usr/bin/change-dropbear
 sed -i 's/\r$//' /usr/bin/install-figlet
 sed -i 's/\r$//' /usr/bin/cek-xray
-install-backup-timer
 install-figlet
 harden-kernel
 echo "0 1 * * * root delete" >> /etc/crontab
