@@ -330,6 +330,7 @@ bash "$tmp_dir/xraay-bot/install.sh"
 cd /usr/bin
 wget -O proxy-warp "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/proxy-warp.sh"
 wget -O install-backup-timer "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/install/install-backup-timer.sh"
+wget -O backup "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/backup.sh"
 wget -O socks-manager "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/socks-manager.sh"
 wget -O change-dropbear "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/change-dropbear.sh"
 wget -O menu-noobzvpn "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/menu-noobzvpn.sh"
@@ -391,6 +392,7 @@ wget -O netf "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/sys
 chmod +x add-host
 chmod +x menu
 chmod +x install-backup-timer
+chmod +x backup
 chmod +x add-ssh
 chmod +x trial
 chmod +x del-ssh
@@ -450,7 +452,8 @@ chmod +x menu-noobzvpn
 chmod +x change-dropbear
 chmod +x proxy-warp
 chmod +x cek-xray
-install-backup-timer
+# rclone baru dikonfigurasi oleh set-br.sh, jadi backup pertama ikut jadual
+install-backup-timer -s /usr/bin/backup --no-run-now
 sed -i 's/\r$//' /usr/bin/proxy-warp
 sed -i 's/\r$//' /usr/bin/menu-noobzvpn
 sed -i 's/\r$//' /usr/bin/change-dropbear
