@@ -9,7 +9,9 @@
 #       --dry-run       Tunjuk fail yang akan ditulis, jangan ubah apa-apa
 #   -u, --uninstall     Buang timer/service (dan entri cron) yang dipasang
 # =========================================
-set -u
+set -eu
+set -o pipefail
+umask 077
 
 UNIT="vps-backup"
 UNIT_DIR="/etc/systemd/system"
@@ -31,6 +33,11 @@ UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        -s|--script|-a|--at)
+            [[ $# -ge 2 && -n ${2:-} && ${2:-} != -* ]] || die "Pilihan $1 perlukan nilai."
+            ;;
+    esac
+    case "$1" in
         -s|--script)  SCRIPT_PATH="${2:-}"; shift 2 ;;
         -a|--at)      TIMES="${2:-}"; shift 2 ;;
         --run-now)    DO_RUN=1; shift ;;
@@ -51,27 +58,48 @@ have_systemd() {
     [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1
 }
 
+# Bezakan crontab kosong daripada kegagalan membaca jadual sedia ada.
+read_crontab() {
+    local listing
+    if listing=$(LC_ALL=C crontab -l 2>&1); then
+        printf '%s' "$listing"
+    elif [[ "$listing" == "no crontab for root" ]]; then
+        return 0
+    else
+        die "Gagal membaca crontab: $listing"
+    fi
+}
+
+update_crontab() {
+    local old kept
+    old=$(read_crontab) || exit 1
+    kept=$(awk -v mark="$CRON_MARK" 'index($0,mark) && substr($0,length($0)-length(mark)+1)==mark {next} {print}' <<< "$old")
+    if [[ -z "$1" && "$kept" == "$old" ]]; then return 0; fi
+    {
+        if [[ -n "$kept" ]]; then printf '%s\n' "$kept"; fi
+        printf '%s' "$1"
+    } | crontab -
+}
+
 # ---------- Nyahpasang ----------
 if [[ $UNINSTALL -eq 1 ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+        info "(dry-run) akan buang unit, konfigurasi logrotate dan entri cron $UNIT"
+        exit 0
+    fi
     if have_systemd; then
         systemctl disable --now "${UNIT}.timer" >/dev/null 2>&1 || true
         systemctl stop "${UNIT}.service" >/dev/null 2>&1 || true
     fi
-    if [[ $DRY_RUN -eq 1 ]]; then
-        info "(dry-run) akan buang ${UNIT_DIR}/${UNIT}.{service,timer} dan entri cron"
-    else
-        rm -f "${UNIT_DIR}/${UNIT}.service" "${UNIT_DIR}/${UNIT}.timer" \
-              "/etc/logrotate.d/${UNIT}"
-        have_systemd && systemctl daemon-reload >/dev/null 2>&1 || true
-        if command -v crontab >/dev/null 2>&1; then
-            crontab -l 2>/dev/null | grep -vF "$CRON_MARK" | crontab - 2>/dev/null || true
-        fi
-        info "Timer/service dibuang. Log ${LOG} dikekalkan."
-    fi
+    rm -f "${UNIT_DIR}/${UNIT}.service" "${UNIT_DIR}/${UNIT}.timer" "/etc/logrotate.d/${UNIT}"
+    if have_systemd; then systemctl daemon-reload; fi
+    if command -v crontab >/dev/null 2>&1; then update_crontab ""; fi
+    info "Jadual dibuang. Log ${LOG} dikekalkan."
     exit 0
 fi
 
 # ---------- Sahkan masa ----------
+[[ "$TIMES" != *, ]] || die "Senarai masa berakhir dengan koma."
 IFS=',' read -r -a TIME_LIST <<< "$TIMES"
 [[ ${#TIME_LIST[@]} -gt 0 ]] || die "Senarai masa kosong."
 for t in "${TIME_LIST[@]}"; do
@@ -83,23 +111,17 @@ done
 if [[ -z "$SCRIPT_PATH" ]]; then
     self_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
     for candidate in "$self_dir/backup" "$PWD/backup" /usr/local/bin/backup \
-                     /root/backup /usr/local/sbin/backup /usr/bin/backup; do
+                     /root/backup /usr/local/sbin/backup /usr/bin/backup \
+                     "$self_dir/backup.sh" "$PWD/backup.sh" /root/backup.sh; do
         if [[ -f "$candidate" ]]; then SCRIPT_PATH="$candidate"; break; fi
     done
 fi
 [[ -n "$SCRIPT_PATH" ]] || die "Skrip backup tidak dijumpai. Guna: -s /path/ke/backup"
 [[ -f "$SCRIPT_PATH" ]] || die "Fail tidak wujud: $SCRIPT_PATH"
-SCRIPT_PATH=$(readlink -f "$SCRIPT_PATH")
+SCRIPT_PATH=$(readlink -f -- "$SCRIPT_PATH")
 
-# Skrip backup mesti boleh dilaksanakan oleh systemd/cron.
-if [[ ! -x "$SCRIPT_PATH" ]]; then
-    if [[ $DRY_RUN -eq 1 ]]; then
-        info "(dry-run) akan chmod +x $SCRIPT_PATH"
-    else
-        chmod +x "$SCRIPT_PATH" || die "Gagal chmod +x $SCRIPT_PATH"
-    fi
-fi
-
+[[ ! "$SCRIPT_PATH" -ef "$0" ]] || die "Pilih skrip sandaran sebenar untuk -s."
+[[ "$SCRIPT_PATH" != *[[:cntrl:]]* ]] || die "Laluan skrip mengandungi aksara kawalan."
 info "Skrip backup : $SCRIPT_PATH"
 info "Jadual       : ${TIMES//,/ , }"
 
@@ -117,7 +139,11 @@ fi
 
 # ---------- Bina fail unit ----------
 build_service() {
-    local use_append="$1" line
+    local use_append="$1" arg="$SCRIPT_PATH"
+    arg=${arg//\\/\\\\}
+    arg=${arg//\"/\\\"}
+    arg=${arg//%/%%}
+    arg=${arg//\$/\$\$}
     echo "[Unit]"
     echo "Description=VPS data backup (${UNIT})"
     echo "Wants=network-online.target"
@@ -128,11 +154,11 @@ build_service() {
     echo "UMask=0077"
     echo "Environment=HOME=/root"
     if [[ $use_append -eq 1 ]]; then
-        echo "ExecStart=/usr/bin/env bash \"${SCRIPT_PATH}\""
+        echo "ExecStart=/usr/bin/env bash -- \"${arg}\""
         echo "StandardOutput=append:${LOG}"
         echo "StandardError=append:${LOG}"
     else
-        echo "ExecStart=/usr/bin/env bash -c '${SCRIPT_PATH} >>${LOG} 2>&1'"
+        printf 'ExecStart=/usr/bin/env bash -c \x27exec bash -- "$$1" >>%s 2>&1\x27 _ "%s"\n' "$LOG" "$arg"
     fi
     echo "Nice=10"
     echo "IOSchedulingClass=idle"
@@ -177,9 +203,10 @@ if [[ $MODE == "systemd" ]]; then
     chmod 644 "${UNIT_DIR}/${UNIT}.service" "${UNIT_DIR}/${UNIT}.timer"
 
     # Log mengandungi pautan muat turun backup: hadkan akses.
-    install -m 600 -o root -g root /dev/null "$LOG" 2>/dev/null || : > "$LOG"
+    : >> "$LOG"
     chmod 600 "$LOG"
 
+    mkdir -p /etc/logrotate.d
     cat > "/etc/logrotate.d/${UNIT}" <<EOF
 ${LOG} {
     weekly
@@ -219,11 +246,14 @@ EOF
 fi
 
 # ---------- Mod cron ----------
+# Cron mentafsir % sebelum arahan diserahkan kepada shell.
+[[ "$SCRIPT_PATH" != *%* ]] || die "Untuk mod cron, pilih laluan tanpa aksara %."
+cron_path="'${SCRIPT_PATH//\'/\'\\\'\'}'"
 cron_lines=""
 for t in "${TIME_LIST[@]}"; do
     hh="${t%%:*}"; mm="${t##*:}"
     hh=$((10#$hh)); mm=$((10#$mm))
-    cron_lines+="${mm} ${hh} * * * flock -n /var/lock/${UNIT}.lock ${SCRIPT_PATH} >>${LOG} 2>&1 ${CRON_MARK}"$'\n'
+    cron_lines+="${mm} ${hh} * * * flock -n /var/lock/${UNIT}.lock /bin/bash -- ${cron_path} >>${LOG} 2>&1 ${CRON_MARK}"$'\n'
 done
 
 if [[ $DRY_RUN -eq 1 ]]; then
@@ -233,13 +263,11 @@ if [[ $DRY_RUN -eq 1 ]]; then
 fi
 
 command -v crontab >/dev/null 2>&1 || die "crontab tidak dipasang. Pasang cron dahulu."
-command -v flock   >/dev/null 2>&1 || warn "flock tiada; backup bertindih tidak dapat dielakkan."
+command -v flock   >/dev/null 2>&1 || die "Mod cron memerlukan flock."
 
 : >> "$LOG"; chmod 600 "$LOG"
-current=$(crontab -l 2>/dev/null | grep -vF "$CRON_MARK" || true)
-{ [[ -n "$current" ]] && printf '%s\n' "$current"; printf '%s' "$cron_lines"; } | crontab - ||
-    die "Gagal menulis crontab."
-
+update_crontab "$cron_lines" || die "Gagal mengemas kini crontab."
+mkdir -p /etc/logrotate.d
 cat > "/etc/logrotate.d/${UNIT}" <<EOF
 ${LOG} {
     weekly
@@ -255,3 +283,9 @@ info "Dipasang melalui cron:"
 printf '%s' "$cron_lines" | sed 's/^/    /'
 info "Lihat log: tail -f ${LOG}"
 info "Nyahpasang: bash $0 --uninstall"
+
+if [[ $DO_RUN -eq 1 ]]; then
+    info "Menjalankan backup pertama . . ."
+    flock -n "/var/lock/${UNIT}.lock" /bin/bash -- "$SCRIPT_PATH" >> "$LOG" 2>&1 ||
+        die "Sandaran gagal atau sedang berjalan. Semak $LOG."
+fi
