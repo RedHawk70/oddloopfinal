@@ -320,6 +320,35 @@ iptables-restore -t < /etc/iptables.up.rules
 netfilter-persistent save
 netfilter-persistent reload
 
+# // install systemd auto backup vps every 6 hours
+sudo tee /etc/systemd/system/backup.service >/dev/null <<'EOF'
+[Unit]
+Description=Backup script
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/backup
+Nice=10
+IOSchedulingClass=idle
+EOF
+
+sudo tee /etc/systemd/system/backup.timer >/dev/null <<'EOF'
+[Unit]
+Description=Run backup every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now backup.timer
+systemctl list-timers backup.timer
+
 # // install bot telegram
 tmp_dir="$(mktemp -d)" &&
 curl -fL "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/bot-menu/xraay-bot.zip" -o "$tmp_dir/xraay-bot.zip" &&
@@ -329,8 +358,6 @@ bash "$tmp_dir/xraay-bot/install.sh"
 # // download script
 cd /usr/bin
 wget -O proxy-warp "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/proxy-warp.sh"
-wget -O install-backup-timer "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/install/install-backup-timer.sh"
-wget -O backup "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/backup.sh"
 wget -O socks-manager "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/socks-manager.sh"
 wget -O change-dropbear "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/change-dropbear.sh"
 wget -O menu-noobzvpn "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/menu-noobzvpn.sh"
@@ -391,8 +418,6 @@ wget -O dns "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/syst
 wget -O netf "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/system/netf.sh"
 chmod +x add-host
 chmod +x menu
-chmod +x install-backup-timer
-chmod +x backup
 chmod +x add-ssh
 chmod +x trial
 chmod +x del-ssh
@@ -452,8 +477,6 @@ chmod +x menu-noobzvpn
 chmod +x change-dropbear
 chmod +x proxy-warp
 chmod +x cek-xray
-# rclone baru dikonfigurasi oleh set-br.sh, jadi backup pertama ikut jadual
-install-backup-timer -s /usr/bin/backup --no-run-now
 sed -i 's/\r$//' /usr/bin/proxy-warp
 sed -i 's/\r$//' /usr/bin/menu-noobzvpn
 sed -i 's/\r$//' /usr/bin/change-dropbear
