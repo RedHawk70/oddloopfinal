@@ -1,18 +1,13 @@
 #!/bin/bash
 # =========================================
 # Pemasang jadual backup VPS (systemd timer, fallback cron)
-#
-# Selepas dipasang, jadual terus aktif dan satu backup dijalankan
-# serta-merta supaya ada bukti ia betul-betul berjalan.
 # Guna: bash install-backup-timer.sh [pilihan]
 #   -s, --script PATH   Lokasi skrip backup (auto-cari jika tidak diberi)
 #   -a, --at LIST       Masa jalan, cth: "00:00,06:00,12:00,18:00" (lalai)
-#       --run-now       Jalankan satu backup sejurus selepas pemasangan (lalai)
-#       --no-run-now    Jangan jalankan backup pertama secara automatik
+#       --run-now       Jalankan satu backup sejurus selepas pemasangan
 #       --cron          Paksa guna cron walaupun systemd ada
 #       --dry-run       Tunjuk fail yang akan ditulis, jangan ubah apa-apa
 #   -u, --uninstall     Buang timer/service (dan entri cron) yang dipasang
-#   -h, --help          Tunjuk bantuan ini
 # =========================================
 set -eu
 set -o pipefail
@@ -29,23 +24,9 @@ info() { echo -e "[ ${green}INFO${NC} ] $*"; }
 warn() { echo -e "[ ${orange}AMARAN${NC} ] $*"; }
 die()  { echo -e "[ ${red}RALAT${NC} ] $*" >&2; exit 1; }
 
-usage() {
-    cat <<'EOF'
-Guna: bash install-backup-timer.sh [pilihan]
-  -s, --script PATH   Lokasi skrip backup (auto-cari jika tidak diberi)
-  -a, --at LIST       Masa jalan, cth: "00:00,06:00,12:00,18:00" (lalai)
-      --run-now       Jalankan satu backup sejurus selepas pemasangan (lalai)
-      --no-run-now    Jangan jalankan backup pertama secara automatik
-      --cron          Paksa guna cron walaupun systemd ada
-      --dry-run       Tunjuk fail yang akan ditulis, jangan ubah apa-apa
-  -u, --uninstall     Buang timer/service (dan entri cron) yang dipasang
-  -h, --help          Tunjuk bantuan ini
-EOF
-}
-
 SCRIPT_PATH=""
 TIMES="$DEFAULT_TIMES"
-DO_RUN=1
+DO_RUN=0
 FORCE_CRON=0
 DRY_RUN=0
 UNINSTALL=0
@@ -60,11 +41,10 @@ while [[ $# -gt 0 ]]; do
         -s|--script)  SCRIPT_PATH="${2:-}"; shift 2 ;;
         -a|--at)      TIMES="${2:-}"; shift 2 ;;
         --run-now)    DO_RUN=1; shift ;;
-        --no-run-now) DO_RUN=0; shift ;;
         --cron)       FORCE_CRON=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -u|--uninstall) UNINSTALL=1; shift ;;
-        -h|--help)    usage; exit 0 ;;
+        -h|--help)    sed -n '2,11p' "$0"; exit 0 ;;
         *) die "Pilihan tidak dikenali: $1" ;;
     esac
 done
@@ -99,65 +79,6 @@ update_crontab() {
         if [[ -n "$kept" ]]; then printf '%s\n' "$kept"; fi
         printf '%s' "$1"
     } | crontab -
-}
-
-# ---------- Semakan status ----------
-log_tail() {
-    [[ -s "$LOG" ]] || return 0
-    tail -n 20 "$LOG" 2>/dev/null | sed 's/^/    /'
-}
-
-# Timer systemd betul-betul aktif DAN ada jadual seterusnya?
-timer_armed() {
-    local next
-    systemctl is-active --quiet "${UNIT}.timer" 2>/dev/null || return 1
-    next=$(systemctl show "${UNIT}.timer" -p NextElapseUSecRealtime --value 2>/dev/null || true)
-    [[ -n "$next" && "$next" != "0" && "$next" != "n/a" ]]
-}
-
-# Kalau timer tak aktif / tiada jadual, muat semula unit dan cuba lagi.
-ensure_timer_armed() {
-    local i
-    for i in 1 2; do
-        if timer_armed; then return 0; fi
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl start "${UNIT}.timer" >/dev/null 2>&1 || true
-        sleep 1
-    done
-    timer_armed
-}
-
-# Daemon cron mesti hidup, kalau tidak entri cron takkan jalan langsung.
-cron_daemon_active() {
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1
-    else
-        ps -e 2>/dev/null | grep -qE ' (cron|crond)$'
-    fi
-}
-
-ensure_cron_daemon() {
-    local svc
-    cron_daemon_active && return 0
-
-    if have_systemd; then
-        for svc in cron crond; do
-            if systemctl list-unit-files --type=service 2>/dev/null | grep -q "^${svc}\.service"; then
-                systemctl enable "${svc}.service" >/dev/null 2>&1 || true
-                systemctl start "${svc}.service" >/dev/null 2>&1 || true
-                cron_daemon_active && return 0
-            fi
-        done
-    fi
-
-    if command -v service >/dev/null 2>&1; then
-        for svc in cron crond; do
-            service "$svc" start >/dev/null 2>&1 || true
-            cron_daemon_active && return 0
-        done
-    fi
-
-    return 1
 }
 
 # ---------- Nyahpasang ----------
@@ -305,50 +226,22 @@ EOF
     fi
 
     systemctl daemon-reload || die "systemctl daemon-reload gagal."
-    systemctl enable "${UNIT}.timer" >/dev/null 2>&1 ||
-        die "Gagal mengaktifkan ${UNIT}.timer (mungkin unit di-mask). Semak: systemctl status ${UNIT}.timer"
-
-    # restart: paksa systemd guna fail unit yang baru ditulis, bukan
-    # jadual lama yang mungkin masih dimuatkan dari pemasangan sebelum ini.
-    systemctl restart "${UNIT}.timer" >/dev/null 2>&1 ||
-        systemctl start "${UNIT}.timer" >/dev/null 2>&1 || true
-
-    if ! ensure_timer_armed; then
-        die "Timer dipasang tetapi TIDAK aktif atau tiada jadual seterusnya.
-  Semak: systemctl status ${UNIT}.timer
-         journalctl -u ${UNIT}.timer -n 30 --no-pager"
-    fi
+    systemctl enable --now "${UNIT}.timer" || die "Gagal mengaktifkan ${UNIT}.timer."
 
     echo ""
-    info "Dipasang dan jadual aktif:"
+    info "Dipasang. Jadual aktif:"
     systemctl list-timers "${UNIT}.timer" --no-pager 2>/dev/null | sed 's/^/    /'
-
-    if [[ $DO_RUN -eq 1 ]]; then
-        echo ""
-        info "Menjalankan backup pertama sekarang . . ."
-        log_before=$(wc -c < "$LOG" 2>/dev/null || echo 0)
-        # Type=oneshot: systemctl start menunggu sehingga backup selesai.
-        if systemctl start "${UNIT}.service"; then
-            info "Backup pertama selesai (result: $(systemctl show "${UNIT}.service" -p Result --value 2>/dev/null || echo unknown))."
-            log_after=$(wc -c < "$LOG" 2>/dev/null || echo 0)
-            if [[ "$log_after" == "$log_before" ]]; then
-                warn "Skrip backup tidak cetak apa-apa ke ${LOG}. Log kosong bukan bermakna ia tidak jalan."
-            fi
-        else
-            rc=$?
-            warn "Backup pertama GAGAL (exit ${rc})."
-            log_tail
-            die "Jadual dipasang tetapi backup gagal berjalan. Betulkan skrip backup dahulu."
-        fi
-    fi
-
     echo ""
-    info "Enabled       : $(systemctl is-enabled "${UNIT}.timer" 2>/dev/null || echo '?')"
-    info "Aktif         : $(systemctl is-active "${UNIT}.timer" 2>/dev/null || echo '?')"
     info "Uji sekarang  : systemctl start ${UNIT}.service"
     info "Lihat log     : tail -f ${LOG}"
     info "Status        : systemctl status ${UNIT}.timer"
     info "Nyahpasang    : bash $0 --uninstall"
+
+    if [[ $DO_RUN -eq 1 ]]; then
+        info "Menjalankan backup pertama . . ."
+        systemctl start "${UNIT}.service" || die "Backup pertama gagal bermula."
+        info "Selesai. Semak: tail -n 50 ${LOG}"
+    fi
     exit 0
 fi
 
@@ -372,16 +265,8 @@ fi
 command -v crontab >/dev/null 2>&1 || die "crontab tidak dipasang. Pasang cron dahulu."
 command -v flock   >/dev/null 2>&1 || die "Mod cron memerlukan flock."
 
-# Entri cron takkan jalan kalau daemon cron sendiri tidak aktif.
-ensure_cron_daemon || die "Daemon cron tidak aktif, jadi jadual tidak akan berjalan.
-  Aktifkan dahulu: systemctl enable --now cron   (atau: service cron start)
-  Kemudian jalankan semula skrip ini."
-
 : >> "$LOG"; chmod 600 "$LOG"
 update_crontab "$cron_lines" || die "Gagal mengemas kini crontab."
-crontab -l 2>/dev/null | grep -qF "$CRON_MARK" ||
-    die "Entri cron tidak dijumpai selepas dipasang. Semak: crontab -l"
-
 mkdir -p /etc/logrotate.d
 cat > "/etc/logrotate.d/${UNIT}" <<EOF
 ${LOG} {
@@ -396,25 +281,11 @@ EOF
 
 info "Dipasang melalui cron:"
 printf '%s' "$cron_lines" | sed 's/^/    /'
-
-if [[ $DO_RUN -eq 1 ]]; then
-    echo ""
-    info "Menjalankan backup pertama sekarang . . ."
-    log_before=$(wc -c < "$LOG" 2>/dev/null || echo 0)
-    if flock -n "/var/lock/${UNIT}.lock" /bin/bash -- "$SCRIPT_PATH" >> "$LOG" 2>&1; then
-        info "Backup pertama selesai."
-        log_after=$(wc -c < "$LOG" 2>/dev/null || echo 0)
-        if [[ "$log_after" == "$log_before" ]]; then
-            warn "Skrip backup tidak cetak apa-apa ke ${LOG}. Log kosong bukan bermakna ia tidak jalan."
-        fi
-    else
-        rc=$?
-        warn "Backup pertama GAGAL (exit ${rc})."
-        log_tail
-        die "Jadual dipasang tetapi backup gagal berjalan. Betulkan skrip backup dahulu."
-    fi
-fi
-
-echo ""
 info "Lihat log: tail -f ${LOG}"
 info "Nyahpasang: bash $0 --uninstall"
+
+if [[ $DO_RUN -eq 1 ]]; then
+    info "Menjalankan backup pertama . . ."
+    flock -n "/var/lock/${UNIT}.lock" /bin/bash -- "$SCRIPT_PATH" >> "$LOG" 2>&1 ||
+        die "Sandaran gagal atau sedang berjalan. Semak $LOG."
+fi
