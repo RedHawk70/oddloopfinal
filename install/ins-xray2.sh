@@ -938,6 +938,7 @@ done
 
 save_domain_metadata
 
+systemctl enable --now xray
 # download script
 cd /usr/bin
 wget -O port-xray "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/change-port/port-xray2.sh"
