@@ -2346,7 +2346,7 @@ fi
 # CREATE VLESS WS TLS
 # ============================================================
 
-sed -i '/#xray-vless-tls$/a\
+sed -i '/^[[:space:]]*#xray-vless-tls[[:space:]]*$/a\
 #vls '"$user $exp $harini $uuid"'\
 },{"id": "'"$uuid"'","email": "'"$user"'"' \
 /usr/local/etc/xray/config.json
@@ -2356,7 +2356,7 @@ sed -i '/#xray-vless-tls$/a\
 # CREATE VLESS WS NONE TLS
 # ============================================================
 
-sed -i '/#xray-vless-nontls$/a\
+sed -i '/^[[:space:]]*#xray-vless-nontls[[:space:]]*$/a\
 #vls '"$user $exp $harini $uuid"'\
 },{"id": "'"$uuid"'","email": "'"$user"'"' \
 /usr/local/etc/xray/none.json
@@ -2366,7 +2366,7 @@ sed -i '/#xray-vless-nontls$/a\
 # CREATE HTTPUPGRADE TLS
 # ============================================================
 
-sed -i '/#httpupgrade-tls$/a\
+sed -i '/^[[:space:]]*#httpupgrade-tls[[:space:]]*$/a\
 #vls-http '"$user $exp $harini $uuid"'\
 },{"id": "'"$uuid"'","email": "'"$user"'"' \
 /usr/local/etc/xray/config.json
@@ -2376,7 +2376,7 @@ sed -i '/#httpupgrade-tls$/a\
 # CREATE HTTPUPGRADE NONE TLS
 # ============================================================
 
-sed -i '/#httpupgrade-nontls$/a\
+sed -i '/^[[:space:]]*#httpupgrade-nontls[[:space:]]*$/a\
 #vls-http '"$user $exp $harini $uuid"'\
 },{"id": "'"$uuid"'","email": "'"$user"'"' \
 /usr/local/etc/xray/none.json
@@ -2386,7 +2386,7 @@ sed -i '/#httpupgrade-nontls$/a\
 # CREATE XHTTP TLS
 # ============================================================
 
-sed -i '/#xray-vless-xhttp-tls[[:space:]]*$/a\
+sed -i '/^[[:space:]]*#xray-vless-xhttp-tls[[:space:]]*$/a\
 #vls-xhttp '"$user $exp $harini $uuid"'\
 },{"id": "'"$uuid"'","email": "'"$user"'"' \
 /usr/local/etc/xray/config.json
@@ -2396,7 +2396,7 @@ sed -i '/#xray-vless-xhttp-tls[[:space:]]*$/a\
 # CREATE XHTTP NONE TLS
 # ============================================================
 
-sed -i '/#xray-vless-xhttp-nontls[[:space:]]*$/a\
+sed -i '/^[[:space:]]*#xray-vless-xhttp-nontls[[:space:]]*$/a\
 #vls-xhttp '"$user $exp $harini $uuid"'\
 },{"id": "'"$uuid"'","email": "'"$user"'"' \
 /usr/local/etc/xray/none.json
