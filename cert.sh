@@ -13,7 +13,7 @@ ACME_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.
 ACME_FALLBACK_URL="https://raw.githubusercontent.com/NiL070/oddloop/main/acme.sh"
 CERT_DIR="/usr/local/etc/xray"
 DOMAIN_FILE="${CERT_DIR}/domain"
-CERT_SCRIPT_VERSION="2027-01-01-ec384-v3"
+CERT_SCRIPT_VERSION="2027-01-01-ec384-v4"
 
 declare -a STOPPED_UNITS=()
 
@@ -38,11 +38,21 @@ restore_units() {
     return 0
   fi
   for unit in "${STOPPED_UNITS[@]}"; do
-    if systemctl start "$unit"; then
+    if systemctl start "$unit" >/dev/null 2>&1; then
       echo -e "\e[0;32m[OK] ${unit} dihidupkan semula.\e[0m"
     else
-      echo -e "\e[0;31m[X] Gagal menghidupkan semula ${unit}.\e[0m" >&2
-      failed=1
+      case "$unit" in
+        xray.service|xray@none.service)
+          echo -e "\e[0;31m[X] Gagal menghidupkan semula ${unit}.\e[0m" >&2
+          failed=1
+          ;;
+        nginx.service)
+          echo -e "\e[0;33m[!] nginx gagal dihidupkan semula secara automatik. Kemungkinan port 80/443 sedang digunakan oleh Xray. Semak 'systemctl status nginx' dan 'ss -ltnp | grep -E :(80|443)'; ubah listen nginx atau hentikan Xray jika perlu.\e[0m" >&2
+          ;;
+        *)
+          echo -e "\e[0;33m[!] ${unit} gagal dihidupkan semula. Semak 'systemctl status ${unit}'.\e[0m" >&2
+          ;;
+      esac
     fi
   done
   STOPPED_UNITS=()
