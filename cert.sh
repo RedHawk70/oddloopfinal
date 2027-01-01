@@ -8,8 +8,12 @@ GitUser="RedHawk70"
 source /var/lib/premium-script/ipvps.conf 2>/dev/null || true
 
 ACME_SH="/root/.acme.sh/acme.sh"
+ACME_HOME="/root/.acme.sh"
+ACME_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
+ACME_FALLBACK_URL="https://raw.githubusercontent.com/NiL070/oddloop/main/acme.sh"
 CERT_DIR="/usr/local/etc/xray"
 DOMAIN_FILE="${CERT_DIR}/domain"
+CERT_SCRIPT_VERSION="2027-01-01-ec384-v3"
 
 declare -a STOPPED_UNITS=()
 
@@ -58,6 +62,46 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+acme_key_is_p384() {
+  local key="$1" info
+  [[ -s "$key" ]] || return 1
+  info=$(LC_ALL=C openssl pkey -in "$key" -text -noout 2>/dev/null || true)
+  [[ "$info" == *secp384r1* || "$info" == *P-384* ]]
+}
+
+# Buang state domain ec-256 yang lama dengan selamat supaya acme.sh tidak
+# memakai semula Le_Keylength lama atau gagal kerana kunci lama sudah wujud.
+prepare_acme_ec384_state() {
+  local target_domain="$1"
+  local domain_dir="$ACME_HOME/${target_domain}_ecc"
+  local conf="$domain_dir/${target_domain}.conf"
+  local key="$domain_dir/${target_domain}.key"
+  local conf_keylength=""
+  local stamp backup_root backup
+
+  [[ -d "$domain_dir" ]] || return 0
+
+  if [[ -f "$conf" ]]; then
+    conf_keylength=$(grep -E '^Le_Keylength=' "$conf" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d "'\"[:space:]\r" || true)
+  fi
+
+  if [[ -f "$conf" && -s "$key" && "$conf_keylength" == "ec-384" ]] && acme_key_is_p384 "$key"; then
+    return 0
+  fi
+
+  stamp=$(date +%Y%m%d-%H%M%S)
+  backup_root="/root/.acme-backup/ec256"
+  backup="$backup_root/${target_domain}-${stamp}-$$"
+  mkdir -p "$backup_root" || return 1
+  echo -e "\e[0;33m[!] State acme.sh lama untuk ${target_domain} dikesan (Le_Keylength='${conf_keylength:-tiada}'). Sandaran ke ${backup}...\e[0m"
+  if ! mv "$domain_dir" "$backup/"; then
+    echo -e "\e[0;31m[X] Gagal memindahkan state acme.sh lama ${domain_dir}.\e[0m" >&2
+    return 1
+  fi
+  echo -e "\e[0;32m[OK] State lama disandarkan; sijil akan dikeluarkan semula dengan EC-384.\e[0m"
+  return 0
+}
+
 domain=""
 if [[ -r "$DOMAIN_FILE" ]]; then
   domain=$(tr -d '[:space:]' < "$DOMAIN_FILE")
@@ -67,13 +111,36 @@ if [[ -z "$domain" ]]; then
   exit 1
 fi
 
+if [[ ! -s "$ACME_SH" ]] || ! grep -q 'PROJECT_NAME="acme.sh"' "$ACME_SH" 2>/dev/null; then
+  mkdir -p "$ACME_HOME" || exit 1
+  chmod 700 "$ACME_HOME" 2>/dev/null || true
+  if command -v curl >/dev/null 2>&1; then
+    if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
+        -o "$ACME_SH" "$ACME_URL"; then
+      curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
+        -o "$ACME_SH" "$ACME_FALLBACK_URL" || exit 1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if ! wget -q --timeout=30 --tries=3 -O "$ACME_SH" "$ACME_URL"; then
+      wget -q --timeout=30 --tries=3 -O "$ACME_SH" "$ACME_FALLBACK_URL" || exit 1
+    fi
+  else
+    echo -e "\e[0;31m[X] curl/wget tiada; tidak dapat memuat turun acme.sh.\e[0m" >&2
+    exit 1
+  fi
+  if ! grep -q 'PROJECT_NAME="acme.sh"' "$ACME_SH" 2>/dev/null; then
+    echo -e "\e[0;31m[X] Fail acme.sh yang dimuat turun tidak sah.\e[0m" >&2
+    exit 1
+  fi
+  chmod +x "$ACME_SH" || exit 1
+fi
 if [[ ! -x "$ACME_SH" ]]; then
-  echo -e "\e[0;31m[X] acme.sh tidak dijumpai di ${ACME_SH}.\e[0m" >&2
-  exit 1
+  chmod +x "$ACME_SH" || exit 1
 fi
 
 clear 2>/dev/null || true
 echo "start"
+echo "cert.sh versi ${CERT_SCRIPT_VERSION}"
 sleep 0.5
 
 # Hentikan perkhidmatan yang mungkin memegang port 80.
@@ -97,8 +164,10 @@ sleep 1
 "$ACME_SH" --set-default-ca --server letsencrypt || \
   echo -e "\e[0;33m[!] Tetapan CA default gagal; cuba teruskan.\e[0m" >&2
 
+prepare_acme_ec384_state "$domain" || exit 1
+
 issue_rc=0
-"$ACME_SH" --issue -d "$domain" --standalone -k ec-256 || issue_rc=$?
+"$ACME_SH" --issue -d "$domain" --standalone -k ec-384 || issue_rc=$?
 # Kod 2 bermakna sijil masih sah dan acme.sh melangkau pengeluaran baharu.
 if (( issue_rc != 0 && issue_rc != 2 )); then
   echo -e "\e[0;31m[X] Gagal mengeluarkan sijil untuk ${domain}.\e[0m" >&2
@@ -116,6 +185,12 @@ if [[ ! -s "${CERT_DIR}/xray.crt" || ! -s "${CERT_DIR}/xray.key" ]]; then
   echo -e "\e[0;31m[X] Fail sijil/kunci tidak lengkap di ${CERT_DIR}.\e[0m" >&2
   exit 1
 fi
+
+if ! acme_key_is_p384 "${CERT_DIR}/xray.key"; then
+  echo -e "\e[0;31m[X] Kunci sijil yang dipasang masih bukan EC-384. Siasat state acme.sh di ${ACME_HOME}.\e[0m" >&2
+  exit 1
+fi
+echo -e "\e[0;32m[OK] Sijil EC-384 dipasang untuk ${domain}.\e[0m"
 
 restore_failed=0
 restore_units || restore_failed=1
