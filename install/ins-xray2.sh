@@ -6,14 +6,16 @@ set -Eeuo pipefail
 
 cert_dir=/usr/local/etc/xray
 MODE="${1:-}"
+SCRIPT_VERSION="2027-01-01-ec384-v3"
+ACME_HOME="/root/.acme.sh"
 
 # ------------------------- TETAPAN ----------------------------
 FORK_URL="${FORK_URL:-https://github.com/RedHawk70/xraycore/releases/download/xrmodv26.2.6-1/Xray-linux-64-v26.2.6-1}"
 BIN="${BIN:-/usr/local/bin/xray}"
 BAK="${BAK:-/usr/local/bin/xray.bakk}"
 INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
-ACME_URL="https://raw.githubusercontent.com/NiL070/oddloop/main/acme.sh"
-ACME_FALLBACK_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
+ACME_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
+ACME_FALLBACK_URL="https://raw.githubusercontent.com/NiL070/oddloop/main/acme.sh"
 
 red=$'\033[31m'; grn=$'\033[32m'; cyn=$'\033[36m'; rst=$'\033[0m'
 step() { printf '\n%s==> %s%s\n' "$cyn" "$*" "$rst"; }
@@ -156,6 +158,7 @@ if [[ -r /etc/os-release ]]; then
   )
 fi
 ok "root, $distro_name ($(uname -m)), systemd tersedia"
+ok "Versi skrip: $SCRIPT_VERSION"
 
 # Simpan nama domain sahaja supaya menu tidak memaparkan IP sebagai domain.
 save_domain_metadata() {
@@ -614,6 +617,47 @@ if [[ -z "$public_ipv4" ]]; then
   public_ipv4=$(detect_public_ipv4 || true)
 fi
 
+acme_key_is_p384() {
+  local key="$1" info
+  [[ -s "$key" ]] || return 1
+  info=$(LC_ALL=C openssl pkey -in "$key" -text -noout 2>/dev/null || true)
+  [[ "$info" == *secp384r1* || "$info" == *P-384* ]]
+}
+
+# acme.sh menyimpan Le_Keylength dalam konf domain. Konf lama ec-256 boleh
+# menyebabkan permintaan baharu terus memakai ec-256 atau gagal kerana kunci
+# lama sudah wujud. Sandarkan dan bersihkan state lama sebelum --issue.
+prepare_acme_ec384_state() {
+  local domain="$1"
+  local domain_dir="$ACME_HOME/${domain}_ecc"
+  local conf="$domain_dir/${domain}.conf"
+  local key="$domain_dir/${domain}.key"
+  local conf_keylength=""
+  local stamp backup_root backup
+
+  [[ -d "$domain_dir" ]] || return 0
+
+  if [[ -f "$conf" ]]; then
+    conf_keylength=$(grep -E '^Le_Keylength=' "$conf" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d "'\"[:space:]\r" || true)
+  fi
+
+  if [[ -f "$conf" && -s "$key" && "$conf_keylength" == "ec-384" ]] && acme_key_is_p384 "$key"; then
+    return 0
+  fi
+
+  stamp=$(date +%Y%m%d-%H%M%S)
+  backup_root="/root/.acme-backup/ec256"
+  backup="$backup_root/${domain}-${stamp}-$$"
+  mkdir -p "$backup_root" || return 1
+  warn "State acme.sh lama untuk $domain dikesan (Le_Keylength='${conf_keylength:-tiada}'). Sandaran ke $backup dan state EC-384 baharu akan dijana..."
+  if ! mv "$domain_dir" "$backup/"; then
+    warn "Gagal memindahkan state acme.sh lama $domain_dir ke sandaran."
+    return 1
+  fi
+  ok "State acme.sh lama disandarkan; sijil akan dikeluarkan semula dengan EC-384."
+  return 0
+}
+
 issue_domain_certificate() {
   local acme issue_status
   local -a issue_args
@@ -635,8 +679,9 @@ issue_domain_certificate() {
     warn "Domain $domain hanya ada rekod AAAA tetapi VPS tiada IPv6; ACME mungkin gagal."
   fi
 
-  install -d -m 0700 /root/.acme.sh || return 1
-  acme=/root/.acme.sh/acme.sh
+  install -d -m 0700 "$ACME_HOME" || return 1
+  prepare_acme_ec384_state "$domain" || return 1
+  acme="$ACME_HOME/acme.sh"
   if [[ ! -s "$acme" ]] || ! grep -q 'PROJECT_NAME="acme.sh"' "$acme" 2>/dev/null; then
     if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
         -o "$TMP/acme.sh" "$ACME_URL"; then
@@ -654,7 +699,7 @@ issue_domain_certificate() {
   "$acme" --install-cronjob >/dev/null 2>&1 \
     || warn "Cron acme.sh gagal dipasang; pembaharuan automatik sijil mungkin tidak aktif."
 
-  issue_args=(--issue -d "$domain" --standalone -k ec-256)
+  issue_args=(--issue -d "$domain" --standalone -k ec-384)
   alt_domain="sshws.$domain"
   if host_resolves_to_server "$alt_domain" "$public_ipv4"; then
     issue_args+=(-d "$alt_domain")
@@ -677,7 +722,12 @@ issue_domain_certificate() {
   "$acme" --installcert -d "$domain" \
     --fullchainpath "$cert_dir/xray.crt" --keypath "$cert_dir/xray.key" \
     --reloadcmd "systemctl restart xray@config.service" --ecc || return 1
-  [[ -s "$cert_dir/xray.crt" && -s "$cert_dir/xray.key" ]]
+  [[ -s "$cert_dir/xray.crt" && -s "$cert_dir/xray.key" ]] || return 1
+  if ! acme_key_is_p384 "$cert_dir/xray.key"; then
+    warn "Kunci sijil yang dipasang masih bukan EC-384. Siasat state acme.sh di $ACME_HOME."
+    return 1
+  fi
+  ok "Sijil EC-384 dipasang untuk $domain."
 }
 
 if [[ -n "$domain" ]] && ! issue_domain_certificate; then
@@ -1543,18 +1593,53 @@ download_helpers() {
     "https://raw.githubusercontent.com/${GitUser}/oddloopfinal/main/menu/xraay2.sh"
   )
   local i name url tmp success failed=()
+  local script_dir="" source_note=""
+  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)
+
+  patch_cert_helper() {
+    local file="$1"
+    sed -i -e 's/-k ec-256/-k ec-384/g' -e 's/--keylength ec-256/--keylength ec-384/g' "$file" 2>/dev/null || true
+  }
+
   mkdir -p /usr/bin
   for i in "${!names[@]}"; do
     name=${names[$i]}
     url=${urls[$i]}
     tmp="$TMP/$name"
     success=false
+    source_note=""
 
-    if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
-        -o "$tmp" "$url"; then
-      if [[ -s "$tmp" ]] && [[ "$(head -c 2 "$tmp" 2>/dev/null || true)" == '#!' ]]; then
-        if install -m 0755 -o root -g root "$tmp" "/usr/bin/$name"; then
+    if [[ "$name" == "certv2ray" ]]; then
+      if [[ -n "$script_dir" && -s "$script_dir/cert.sh" ]] \
+         && grep -q -- '-k ec-384' "$script_dir/cert.sh" 2>/dev/null \
+         && ! grep -q -- '-k ec-256' "$script_dir/cert.sh" 2>/dev/null \
+         && ! grep -q -- '--keylength ec-256' "$script_dir/cert.sh" 2>/dev/null \
+         && [[ "$(head -c 2 "$script_dir/cert.sh" 2>/dev/null || true)" == '#!' ]]; then
+        if install -m 0755 -o root -g root "$script_dir/cert.sh" "/usr/bin/$name"; then
           success=true
+          source_note=" (daripada $script_dir/cert.sh)"
+        fi
+      fi
+      if [[ "$success" != true && -s "/usr/bin/$name" ]] \
+         && grep -q -- '-k ec-384' "/usr/bin/$name" 2>/dev/null \
+         && ! grep -q -- '-k ec-256' "/usr/bin/$name" 2>/dev/null \
+         && ! grep -q -- '--keylength ec-256' "/usr/bin/$name" 2>/dev/null \
+         && [[ "$(head -c 2 "/usr/bin/$name" 2>/dev/null || true)" == '#!' ]]; then
+        success=true
+        source_note=" (sedia ada, EC-384)"
+      fi
+    fi
+
+    if [[ "$success" != true ]]; then
+      if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
+          -o "$tmp" "$url"; then
+        if [[ -s "$tmp" ]] && [[ "$(head -c 2 "$tmp" 2>/dev/null || true)" == '#!' ]]; then
+          if [[ "$name" == "certv2ray" ]]; then
+            patch_cert_helper "$tmp"
+          fi
+          if install -m 0755 -o root -g root "$tmp" "/usr/bin/$name"; then
+            success=true
+          fi
         fi
       fi
     fi
@@ -1563,6 +1648,9 @@ download_helpers() {
       rm -f "$tmp"
       if wget -q --timeout=30 --tries=3 -O "$tmp" "$url" 2>/dev/null; then
         if [[ -s "$tmp" ]] && [[ "$(head -c 2 "$tmp" 2>/dev/null || true)" == '#!' ]]; then
+          if [[ "$name" == "certv2ray" ]]; then
+            patch_cert_helper "$tmp"
+          fi
           if install -m 0755 -o root -g root "$tmp" "/usr/bin/$name"; then
             success=true
           fi
@@ -1571,7 +1659,7 @@ download_helpers() {
     fi
 
     if [[ "$success" == true ]]; then
-      ok "Skrip $name dikemas kini."
+      ok "Skrip $name siap${source_note}."
     else
       warn "Gagal muat turun skrip $name; fail lama (jika ada) dikekalkan."
       failed+=("$name")
