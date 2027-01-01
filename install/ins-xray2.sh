@@ -6,7 +6,7 @@ set -Eeuo pipefail
 
 cert_dir=/usr/local/etc/xray
 MODE="${1:-}"
-SCRIPT_VERSION="2027-01-01-ec384-v3"
+SCRIPT_VERSION="2027-01-01-ec384-v4"
 ACME_HOME="/root/.acme.sh"
 
 # ------------------------- TETAPAN ----------------------------
@@ -92,7 +92,38 @@ prev_service_enabled=false
 prev_config_active=false
 prev_none_active=false
 web_stopped=()
-web_disabled=()
+web_reenable=()
+
+restore_web_services() {
+  local unit failed=0
+  if (( ${#web_stopped[@]} == 0 && ${#web_reenable[@]} == 0 )); then
+    return 0
+  fi
+  if (( ${#web_reenable[@]} > 0 )); then
+    for unit in "${web_reenable[@]}"; do
+      if systemctl enable "$unit" >/dev/null 2>&1; then
+        ok "$unit di-enable semula supaya boleh bermula automatik selepas reboot."
+      else
+        warn "$unit tidak dapat di-enable; semak 'systemctl enable $unit'."
+      fi
+    done
+    web_reenable=()
+  fi
+  for unit in "${web_stopped[@]}"; do
+    if systemctl start "$unit" >/dev/null 2>&1; then
+      ok "$unit dihidupkan semula."
+    else
+      if [[ "$unit" == "nginx.service" ]]; then
+        warn "nginx gagal dihidupkan semula secara automatik. Kemungkinan port 80/443 sedang digunakan oleh Xray (xray@none/xray@config). Semak 'systemctl status nginx' dan 'ss -ltnp | grep -E :(80|443)'; ubah listen nginx atau hentikan Xray jika perlu."
+      else
+        warn "$unit gagal dihidupkan semula. Semak 'systemctl status $unit'."
+      fi
+      failed=1
+    fi
+  done
+  web_stopped=()
+  return "$failed"
+}
 
 cleanup() {
   local unit
@@ -124,16 +155,7 @@ cleanup() {
       systemctl start xray@none.service >/dev/null 2>&1 || warn "xray@none gagal dihidupkan semula."
     fi
 
-    if (( ${#web_disabled[@]} > 0 )); then
-      for unit in "${web_disabled[@]}"; do
-        systemctl enable "$unit" >/dev/null 2>&1 || true
-      done
-    fi
-    if (( ${#web_stopped[@]} > 0 )); then
-      for unit in "${web_stopped[@]}"; do
-        systemctl start "$unit" >/dev/null 2>&1 || warn "$unit gagal dihidupkan semula."
-      done
-    fi
+    restore_web_services || true
   fi
   rm -rf "$TMP"
 }
@@ -372,23 +394,25 @@ capture_and_stop_runtime() {
     fi
   done
 
-  # Xray memerlukan port 80 dan 443. Hentikan dan nyahaktifkan pelayan web
-  # biasa supaya tiada konflik semasa cert dan selepas reboot.
+  # Xray memerlukan port 80 dan 443. Hentikan pelayan web yang aktif
+  # sementara sahaja dan hidupkan semula pada penghujung pemasangan.
+  # Keadaan enable asal dikekalkan; servis yang aktif tetapi disabled akan
+  # di-enable semula supaya ia benar-benar auto-start selepas reboot.
   for svc in nginx apache2 httpd caddy lighttpd openresty; do
     if systemctl is-active --quiet "$svc.service" 2>/dev/null; then
+      if ! systemctl is-enabled --quiet "$svc.service" 2>/dev/null; then
+        web_reenable+=("$svc.service")
+        warn "$svc.service aktif tetapi belum enabled; ia akan di-enable semula supaya boleh auto-start selepas reboot."
+      fi
       if systemctl stop "$svc.service"; then
         web_stopped+=("$svc.service")
-        warn "$svc.service dihentikan kerana Xray memerlukan port 80/443."
+        warn "$svc.service dihentikan sementara kerana Xray memerlukan port 80/443."
       else
         die "Gagal hentikan $svc.service yang mungkin menggunakan port 80/443."
       fi
-    fi
-    if systemctl is-enabled --quiet "$svc.service" 2>/dev/null; then
-      if systemctl disable "$svc.service" >/dev/null 2>&1; then
-        web_disabled+=("$svc.service")
-      else
-        warn "$svc.service tidak dapat dinyahaktifkan; ia mungkin berkonflik selepas reboot."
-      fi
+    elif [[ "$svc" == "nginx" ]] && systemctl cat "$svc.service" >/dev/null 2>&1 && \
+         ! systemctl is-enabled --quiet "$svc.service" 2>/dev/null; then
+      warn "nginx.service tidak aktif dan tidak enabled. Jika ia dimatikan oleh versi skrip lama, jalankan 'systemctl enable --now nginx' selepas pemasangan."
     fi
   done
 
@@ -1579,6 +1603,11 @@ ok "xray@config dan xray@none aktif."
 if ! save_domain_metadata; then
   warn "Gagal mengemas kini metadata domain di /root/domain dan /etc/xray/domain."
 fi
+
+# Hidupkan semula pelayan web yang tadi dihentikan. Kegagalan nginx (contohnya
+# kerana port 80/443 kini digunakan oleh Xray) hanya diberi amaran dan tidak
+# menggagalkan pemasangan Xray.
+restore_web_services || true
 
 install_complete=true
 
