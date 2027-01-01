@@ -350,7 +350,6 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now backup.timer
-systemctl list-timers backup.timer
 
 # // install bot telegram
 tmp_dir="$(mktemp -d)" &&
